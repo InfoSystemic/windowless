@@ -1,0 +1,831 @@
+diff --git a/mono/metadata/class-init.c b/mono/metadata/class-init.c
+index ca6da95..839591c 100644
+--- a/mono/metadata/class-init.c
++++ b/mono/metadata/class-init.c
+@@ -47,6 +47,74 @@ static gint32 inflated_classes_size;
+ gint32 mono_inflated_methods_size;
+ static gint32 class_def_count, class_gtd_count, class_ginst_count, class_gparam_count, class_array_count, class_pointer_count;
+ 
++typedef struct {
++	int count;
++	guint8 *bits;
++} InterfaceBitmap;
++
++static GHashTable *interface_bitmaps; /* hash of the ids -> GSList of InterfaceBitmap */
++
++static int
++compare_ids (const void *a, const void *b)
++{
++	guint32 x = *(const guint32 *)a, y = *(const guint32 *)b;
++	return x < y ? -1 : x > y;
++}
++
++/*
++ * get_interface_bitmap:
++ *
++ *   Most classes have exactly the interfaces another one has, so they share one bitmap. Shared bitmaps are kept for good, and
++ * are never changed.
++ *
++ * LOCKING: Assumes the loader lock is held.
++ */
++static guint8 *
++get_interface_bitmap (MonoClass **interfaces, int count)
++{
++	guint32 hash = count, others = 0, *ids;
++	GSList *list, *l;
++	InterfaceBitmap *b;
++	int i;
++
++	for (i = 0; i < count; i++) {
++		guint32 id = interfaces [i]->interface_id, h = id * 0x9E3779B1u;
++		hash += h ^ (h >> 15); /* the order doesn't matter */
++		if (id >= MONO_INTERFACE_DENSE_IDS)
++			others ++;
++	}
++
++	if (!interface_bitmaps)
++		interface_bitmaps = g_hash_table_new (NULL, NULL);
++	list = (GSList *)g_hash_table_lookup (interface_bitmaps, GUINT_TO_POINTER (hash));
++	for (l = list; l; l = l->next) {
++		b = (InterfaceBitmap *)l->data;
++		if (b->count != count)
++			continue;
++		for (i = 0; i < count; i++) {
++			if (!mono_class_interface_match (b->bits, interfaces [i]->interface_id))
++				break;
++		}
++		if (i == count)
++			return b->bits;
++	}
++
++	b = g_new0 (InterfaceBitmap, 1);
++	b->count = count;
++	b->bits = (guint8 *)g_malloc0 (MONO_INTERFACE_DENSE_BYTES + sizeof (guint32) * (1 + others));
++	ids = (guint32 *)(b->bits + MONO_INTERFACE_DENSE_BYTES);
++	for (i = 0; i < count; i++) {
++		guint32 id = interfaces [i]->interface_id;
++		if (id < MONO_INTERFACE_DENSE_IDS)
++			b->bits [id >> 3] |= (1 << (id & 7));
++		else
++			ids [++ids [0]] = id;
++	}
++	qsort (ids + 1, others, sizeof (guint32), compare_ids);
++	g_hash_table_insert (interface_bitmaps, GUINT_TO_POINTER (hash), g_slist_prepend (list, b));
++	return b->bits;
++}
++
+ /* Low level lock which protects data structures in this module */
+ static mono_mutex_t classes_mutex;
+ 
+@@ -1521,20 +1589,10 @@ print_implemented_interfaces (MonoClass *klass)
+ 			printf ("(%d,F)", i);
+ 	printf ("\n");
+ 	printf ("Dump interface flags:");
+-#ifdef COMPRESSED_INTERFACE_BITMAP
+-	{
+-		const uint8_t* p = klass->interface_bitmap;
+-		i = klass->max_interface_id;
+-		while (i > 0) {
+-			printf (" %d x 00 %02X", p [0], p [1]);
+-			i -= p [0] * 8;
+-			i -= 8;
+-		}
+-	}
+-#else
+-	for (i = 0; i < ((((klass->max_interface_id + 1) >> 3)) + (((klass->max_interface_id + 1) & 7)? 1 :0)); i++)
++	for (i = 0; i < MONO_INTERFACE_DENSE_BYTES; i++)
+ 		printf (" %02X", klass->interface_bitmap [i]);
+-#endif
++	for (i = 1; i <= ((guint32 *)(klass->interface_bitmap + MONO_INTERFACE_DENSE_BYTES)) [0]; i++)
++		printf (" %d", ((guint32 *)(klass->interface_bitmap + MONO_INTERFACE_DENSE_BYTES)) [i]);
+ 	printf ("\n");
+ 	while (klass != NULL) {
+ 		printf ("[LEVEL %d] Implemented interfaces by class %s:\n", ancestor_level, klass->name);
+@@ -1633,107 +1691,67 @@ set_interface_and_offset (int num_ifaces, MonoClass **interfaces_full, int *inte
+ 
+ #ifdef COMPRESSED_INTERFACE_BITMAP
+ 
+-/*
+- * Compressed interface bitmap design.
+- *
+- * Interface bitmaps take a large amount of memory, because their size is
+- * linear with the maximum interface id assigned in the process (each interface
+- * is assigned a unique id as it is loaded). The number of interface classes
+- * is high because of the many implicit interfaces implemented by arrays (we'll
+- * need to lazy-load them in the future).
+- * Most classes implement a very small number of interfaces, so the bitmap is
+- * sparse. This bitmap needs to be checked by interface casts, so access to the
+- * needed bit must be fast and doable with few jit instructions.
+- *
+- * The current compression format is as follows:
+- * *) it is a sequence of one or more two-byte elements
+- * *) the first byte in the element is the count of empty bitmap bytes
+- * at the current bitmap position
+- * *) the second byte in the element is an actual bitmap byte at the current
+- * bitmap position
+- *
+- * As an example, the following compressed bitmap bytes:
+- * 	0x07 0x01 0x00 0x7
+- * correspond to the following bitmap:
+- * 	0x00 0x00 0x00 0x00 0x00 0x00 0x00 0x01 0x07
+- *
+- * Each two-byte element can represent up to 2048 bitmap bits, but as few as a single
+- * bitmap byte for non-sparse sequences. In practice the interface bitmaps created
+- * during a gmcs bootstrap are reduced to less tha 5% of the original size.
+- */
+-
+ /**
+  * mono_compress_bitmap:
+- * \param dest destination buffer
+- * \param bitmap bitmap buffer
++ * \param dest destination buffer, or NULL to only learn the size
++ * \param bitmap plain bitmap, one bit per interface id
+  * \param size size of \p bitmap in bytes
+- *
+- * This is a mono internal function.
+- * The \p bitmap data is compressed into a format that is small but
+- * still searchable in few instructions by the JIT and runtime.
+- * The compressed data is stored in the buffer pointed to by the
+- * \p dest array. Passing a NULL value for \p dest allows to just compute
+- * the size of the buffer.
+- * This compression algorithm assumes the bits set in the bitmap are
+- * few and far between, like in interface bitmaps.
+- * \returns The size of the compressed bitmap in bytes.
++ * Writes the compact form of \p bitmap, see MONO_INTERFACE_DENSE_BYTES.
++ * \returns the size of the compact form in bytes
+  */
+ int
+ mono_compress_bitmap (uint8_t *dest, const uint8_t *bitmap, int size)
+ {
+-	int numz = 0;
+-	int res = 0;
+-	const uint8_t *end = bitmap + size;
+-	while (bitmap < end) {
+-		if (*bitmap || numz == 255) {
+-			if (dest) {
+-				*dest++ = numz;
+-				*dest++ = *bitmap;
+-			}
+-			res += 2;
+-			numz = 0;
+-			bitmap++;
++	guint32 count = 0, *ids = dest ? (guint32 *)(dest + MONO_INTERFACE_DENSE_BYTES) : NULL;
++	int id;
++
++	if (dest)
++		memcpy (dest, bitmap, MIN (size, MONO_INTERFACE_DENSE_BYTES));
++	for (id = MONO_INTERFACE_DENSE_IDS; id < size * 8; id++) {
++		if (!bitmap [id >> 3]) {
++			id |= 7;
+ 			continue;
+ 		}
+-		bitmap++;
+-		numz++;
+-	}
+-	if (numz) {
+-		res += 2;
+-		if (dest) {
+-			*dest++ = numz;
+-			*dest++ = 0;
++		if (bitmap [id >> 3] & (1 << (id & 7))) {
++			count ++;
++			if (dest)
++				ids [count] = id;
+ 		}
+ 	}
+-	return res;
++	if (dest)
++		ids [0] = count;
++	return MONO_INTERFACE_DENSE_BYTES + sizeof (guint32) * (1 + count);
+ }
+ 
+ /**
+  * mono_class_interface_match:
+- * \param bitmap a compressed bitmap buffer
+- * \param id the index to check in the bitmap
+- *
++ * \param bitmap a bitmap in the compact form
++ * \param id the interface id to look for
+  * This is a mono internal function.
+- * Checks if a bit is set in a compressed interface bitmap. \p id must
+- * be already checked for being smaller than the maximum id encoded in the
+- * bitmap.
+- *
+- * \returns A non-zero value if bit \p id is set in the bitmap \p bitmap,
+- * FALSE otherwise.
++ * \returns a non-zero value if \p id is one of the ids in \p bitmap
+  */
+ int
+ mono_class_interface_match (const uint8_t *bitmap, int id)
+ {
+-	while (TRUE) {
+-		id -= bitmap [0] * 8;
+-		if (id < 8) {
+-			if (id < 0)
+-				return 0;
+-			return bitmap [1] & (1 << id);
+-		}
+-		bitmap += 2;
+-		id -= 8;
++	const guint32 *ids;
++	guint32 low, high;
++
++	if (id < MONO_INTERFACE_DENSE_IDS)
++		return bitmap [id >> 3] & (1 << (id & 7));
++
++	ids = (const guint32 *)(bitmap + MONO_INTERFACE_DENSE_BYTES);
++	low = 1;
++	high = ids [0];
++	while (low <= high) {
++		guint32 middle = (low + high) / 2;
++		if (ids [middle] == (guint32)id)
++			return 1;
++		if (ids [middle] < (guint32)id)
++			low = middle + 1;
++		else
++			high = middle - 1;
+ 	}
++	return 0;
+ }
+ #endif
+ 
+@@ -1915,31 +1933,14 @@ publish:
+ 		if (!overwrite)
+ 			g_assert (klass->interface_offsets_count == interface_offsets_count);
+ 	} else {
+-		uint8_t *bitmap;
+-		int bsize;
+ 		klass->interface_offsets_count = interface_offsets_count;
+ 		klass->interfaces_packed = (MonoClass **)mono_class_alloc (klass, sizeof (MonoClass*) * interface_offsets_count);
+ 		klass->interface_offsets_packed = (guint16 *)mono_class_alloc (klass, sizeof (guint16) * interface_offsets_count);
+-		bsize = (sizeof (guint8) * ((max_iid + 1) >> 3)) + (((max_iid + 1) & 7)? 1 :0);
+-#ifdef COMPRESSED_INTERFACE_BITMAP
+-		bitmap = g_malloc0 (bsize);
+-#else
+-		bitmap = (uint8_t *)mono_class_alloc0 (klass, bsize);
+-#endif
+ 		for (i = 0; i < interface_offsets_count; i++) {
+-			guint32 id = interfaces_full [i]->interface_id;
+-			bitmap [id >> 3] |= (1 << (id & 7));
+ 			klass->interfaces_packed [i] = interfaces_full [i];
+ 			klass->interface_offsets_packed [i] = interface_offsets_full [i];
+ 		}
+-#ifdef COMPRESSED_INTERFACE_BITMAP
+-		i = mono_compress_bitmap (NULL, bitmap, bsize);
+-		klass->interface_bitmap = mono_class_alloc0 (klass, i);
+-		mono_compress_bitmap (klass->interface_bitmap, bitmap, bsize);
+-		g_free (bitmap);
+-#else
+-		klass->interface_bitmap = bitmap;
+-#endif
++		klass->interface_bitmap = get_interface_bitmap (interfaces_full, interface_offsets_count);
+ 	}
+ end:
+ 	mono_loader_unlock ();
+diff --git a/mono/metadata/class-internals.h b/mono/metadata/class-internals.h
+index 2a029ca..0b99c37 100644
+--- a/mono/metadata/class-internals.h
++++ b/mono/metadata/class-internals.h
+@@ -261,10 +261,14 @@ union _MonoClassSizes {
+ 		int generic_param_token; /* for generic param types, both var and mvar */
+ };
+ 
+-/* enabled only with small config for now: we might want to do it unconditionally */
+-#ifdef MONO_SMALL_CONFIG
++/*
++ * Every instance of a generic interface has an interface id of its own, so a big program has hundreds of thousands of them,
++ * and a plain bitmap for one class takes tens of kilobytes. The compact form has bits for the first ids only, the ones nearly
++ * all checks are about (compiled code tests those directly). They are followed by the number of other ids and the sorted ids.
++ */
+ #define COMPRESSED_INTERFACE_BITMAP 1
+-#endif
++#define MONO_INTERFACE_DENSE_BYTES 256
++#define MONO_INTERFACE_DENSE_IDS (MONO_INTERFACE_DENSE_BYTES * 8)
+ 
+ 
+ #ifdef ENABLE_CHECKED_BUILD_PRIVATE_TYPES
+@@ -433,6 +437,8 @@ struct _MonoGenericClass {
+ 	 * so it is easy to free.
+ 	 */
+ 	MonoImageSet *owner;
++
++	guint hash;	/* mono_generic_class_hash () of this one, 0 until somebody asked for it */
+ };
+ 
+ /* Additional details about a MonoGenericParam */
+diff --git a/mono/metadata/class-private-definition.h b/mono/metadata/class-private-definition.h
+index 9191bd0..4b1cf20 100644
+--- a/mono/metadata/class-private-definition.h
++++ b/mono/metadata/class-private-definition.h
+@@ -29,7 +29,7 @@ struct _MonoClass {
+ 
+ 	int        instance_size; /* object instance size */
+ 
+-	guint inited          : 1;
++	guint8 inited;
+ 
+ 	/* A class contains static and non static data. Static data can be
+ 	 * of the same type as the class itselfs, but it does not influence
+@@ -40,50 +40,53 @@ struct _MonoClass {
+ 	 * initialise all static fields.
+ 	 */
+ 
+-	/* ALL BITFIELDS SHOULD BE WRITTEN WHILE HOLDING THE LOADER LOCK */
+-	guint size_inited     : 1;
+-	guint valuetype       : 1; /* derives from System.ValueType */
+-	guint enumtype        : 1; /* derives from System.Enum */
+-	guint blittable       : 1; /* class is blittable */
+-	guint unicode         : 1; /* class uses unicode char when marshalled */
+-	guint wastypebuilder  : 1; /* class was created at runtime from a TypeBuilder */
+-	guint is_array_special_interface : 1; /* gtd or ginst of once of the magic interfaces that arrays implement */
+-	guint is_byreflike    : 1; /* class is a valuetype and has System.Runtime.CompilerServices.IsByRefLikeAttribute */
++	/*
++	 * One byte each and not one bit: threads set these at the same time, and writing one bit of a word can undo what
++	 * another thread has just written to the bit next to it. A lost interfaces_inited makes a class unusable.
++	 */
++	guint8 size_inited;
++	guint8 valuetype; /* derives from System.ValueType */
++	guint8 enumtype; /* derives from System.Enum */
++	guint8 blittable; /* class is blittable */
++	guint8 unicode; /* class uses unicode char when marshalled */
++	guint8 wastypebuilder; /* class was created at runtime from a TypeBuilder */
++	guint8 is_array_special_interface; /* gtd or ginst of once of the magic interfaces that arrays implement */
++	guint8 is_byreflike; /* class is a valuetype and has System.Runtime.CompilerServices.IsByRefLikeAttribute */
+ 
+ 	/* next byte */
+ 	guint8 min_align;
+ 
+ 	/* next byte */
+-	guint packing_size    : 4;
+-	guint ghcimpl         : 1; /* class has its own GetHashCode impl */ 
+-	guint has_finalize    : 1; /* class has its own Finalize impl */ 
++	guint8 packing_size;
++	guint8 ghcimpl; /* class has its own GetHashCode impl */ 
++	guint8 has_finalize; /* class has its own Finalize impl */ 
+ #ifndef DISABLE_REMOTING
+-	guint marshalbyref    : 1; /* class is a MarshalByRefObject */
+-	guint contextbound    : 1; /* class is a ContextBoundObject */
++	guint8 marshalbyref; /* class is a MarshalByRefObject */
++	guint8 contextbound; /* class is a ContextBoundObject */
+ #endif
+ 	/* next byte */
+-	guint delegate        : 1; /* class is a Delegate */
+-	guint gc_descr_inited : 1; /* gc_descr is initialized */
+-	guint has_cctor       : 1; /* class has a cctor */
+-	guint has_references  : 1; /* it has GC-tracked references in the instance */
+-	guint has_static_refs : 1; /* it has static fields that are GC-tracked */
+-	guint no_special_static_fields : 1; /* has no thread/context static fields */
++	guint8 delegate; /* class is a Delegate */
++	guint8 gc_descr_inited; /* gc_descr is initialized */
++	guint8 has_cctor; /* class has a cctor */
++	guint8 has_references; /* it has GC-tracked references in the instance */
++	guint8 has_static_refs; /* it has static fields that are GC-tracked */
++	guint8 no_special_static_fields; /* has no thread/context static fields */
+ 	/* directly or indirectly derives from ComImport attributed class.
+ 	 * this means we need to create a proxy for instances of this class
+ 	 * for COM Interop. set this flag on loading so all we need is a quick check
+ 	 * during object creation rather than having to traverse supertypes
+ 	 */
+-	guint is_com_object : 1; 
+-	guint nested_classes_inited : 1; /* Whenever nested_class is initialized */
++	guint8 is_com_object; 
++	guint8 nested_classes_inited; /* Whenever nested_class is initialized */
+ 
+ 	/* next byte*/
+-	guint interfaces_inited : 1; /* interfaces is initialized */
+-	guint simd_type : 1; /* class is a simd intrinsic type */
+-	guint has_finalize_inited    : 1; /* has_finalize is initialized */
+-	guint fields_inited : 1; /* setup_fields () has finished */
+-	guint has_failure : 1; /* See mono_class_get_exception_data () for a MonoErrorBoxed with the details */
+-	guint has_weak_fields : 1; /* class has weak reference fields */
+-	guint has_dim_conflicts : 1; /* Class has conflicting default interface methods */
++	guint8 interfaces_inited; /* interfaces is initialized */
++	guint8 simd_type; /* class is a simd intrinsic type */
++	guint8 has_finalize_inited; /* has_finalize is initialized */
++	guint8 fields_inited; /* setup_fields () has finished */
++	guint8 has_failure; /* See mono_class_get_exception_data () for a MonoErrorBoxed with the details */
++	guint8 has_weak_fields; /* class has weak reference fields */
++	guint8 has_dim_conflicts; /* Class has conflicting default interface methods */
+ 
+ 	MonoClass  *parent;
+ 	MonoClass  *nested_in;
+diff --git a/mono/metadata/icall.c b/mono/metadata/icall.c
+index 6d16b9c..76b2fa7 100644
+--- a/mono/metadata/icall.c
++++ b/mono/metadata/icall.c
+@@ -399,6 +399,13 @@ array_set_value_impl (MonoArrayHandle arr_handle, MonoObjectHandle value_handle,
+ 			set_invalid_cast (error, vc, ec);
+ 			goto leave;
+ 		}
++#else
++		/* Only a T fits into a T?. Without this check a text stopped the whole program and a number of another size was copied byte by byte. */
++		if (vc && vc != m_class_get_nullable_elem_class (ec)) {
++			mono_get_runtime_callbacks ()->set_cast_details (vc, ec);
++			mono_error_set_invalid_cast (error);
++			goto leave;
++		}
+ #endif
+ 		MONO_ENTER_NO_SAFEPOINTS;
+ 		ea = (gpointer*) mono_array_addr_with_size_internal (MONO_HANDLE_RAW (arr_handle), esize, pos);
+diff --git a/mono/metadata/image.c b/mono/metadata/image.c
+index e0b86dd..1e9fd21 100644
+--- a/mono/metadata/image.c
++++ b/mono/metadata/image.c
+@@ -2446,6 +2446,8 @@ mono_image_close_except_pools (MonoImage *image)
+ 		mono_conc_hashtable_destroy (image->var_gparam_cache);
+ 	if (image->mvar_gparam_cache)
+ 		mono_conc_hashtable_destroy (image->mvar_gparam_cache);
++	g_free (image->nested_index);
++	image->nested_index = NULL;
+ 	free_hash (image->wrapper_param_names);
+ #ifndef ENABLE_NETCORE
+ 	free_hash (image->pinvoke_scopes);
+diff --git a/mono/metadata/mempool.c b/mono/metadata/mempool.c
+index ab9fc28..ba8da08 100644
+--- a/mono/metadata/mempool.c
++++ b/mono/metadata/mempool.c
+@@ -245,8 +245,10 @@ get_next_size (MonoMemPool *pool, int size)
+ 	while (target < size) {
+ 		target += target / 2;
+ 	}
+-	if (target > MONO_MEMPOOL_PAGESIZE && size <= MONO_MEMPOOL_PAGESIZE)
+-		target = MONO_MEMPOOL_PAGESIZE;
++	/* Small pools stay small. A pool that has passed 1 MB grows by 64 KB at a time: far fewer blocks, and less left over at their ends. */
++	guint limit = pool->d.allocated > 1024 * 1024 ? 64 * 1024 : MONO_MEMPOOL_PAGESIZE;
++	if (target > limit && size <= limit)
++		target = limit;
+ 	return target;
+ }
+ 
+diff --git a/mono/metadata/metadata-internals.h b/mono/metadata/metadata-internals.h
+index 9388d69..a5e444d 100644
+--- a/mono/metadata/metadata-internals.h
++++ b/mono/metadata/metadata-internals.h
+@@ -584,6 +584,9 @@ struct _MonoImage {
+ 	 * It's meant to be used only to mutate and query structures part of this image.
+ 	 */
+ 	mono_mutex_t    lock;
++
++	/* For each class the first row of the NestedClass table that names it as the enclosing one, then for each row the next such row */
++	guint32 *nested_index;
+ };
+ 
+ /*
+diff --git a/mono/metadata/metadata.c b/mono/metadata/metadata.c
+index 47d3273..5a09c2e 100644
+--- a/mono/metadata/metadata.c
++++ b/mono/metadata/metadata.c
+@@ -5041,10 +5041,40 @@ mono_metadata_nesting_typedef (MonoImage *meta, guint32 index, guint32 start_ind
+ 	MonoTableInfo *tdef = &meta->tables [MONO_TABLE_NESTEDCLASS];
+ 	guint32 start;
+ 	guint32 class_index = mono_metadata_token_index (index);
++	guint32 classes = meta->tables [MONO_TABLE_TYPEDEF].rows;
+ 	
+ 	if (!tdef->base)
+ 		return 0;
+ 
++	if (!image_is_dynamic (meta) && class_index <= classes) {
++		guint32 *first = meta->nested_index;
++		if (!first) {
++			/*
++			 * The rows aren't sorted by enclosing class. A library with tens of thousands of nested classes made
++			 * every question a walk through all of them, so note once who belongs to whom.
++			 */
++			first = g_new0 (guint32, classes + 1 + tdef->rows + 1);
++			for (start = tdef->rows; start > 0; --start) {
++				guint32 enclosing = mono_metadata_decode_row_col (tdef, start - 1, MONO_NESTED_CLASS_ENCLOSING);
++				if (enclosing <= classes) {
++					first [classes + 1 + start] = first [enclosing];
++					first [enclosing] = start;
++				}
++			}
++			guint32 *other = (guint32 *)mono_atomic_cas_ptr ((gpointer *)&meta->nested_index, first, NULL);
++			if (other) {
++				g_free (first);
++				first = other;
++			}
++		}
++		guint32 *next = first + classes + 1;
++		if (start_index > 1 && start_index - 1 <= tdef->rows && class_index == mono_metadata_decode_row_col (tdef, start_index - 2, MONO_NESTED_CLASS_ENCLOSING))
++			return next [start_index - 1];
++		for (start = first [class_index]; start && start < start_index; start = next [start])
++			;
++		return start;
++	}
++
+ 	start = start_index;
+ 
+ 	while (start <= tdef->rows) {
+@@ -5571,14 +5601,26 @@ mono_metadata_type_hash (MonoType *t1)
+ 		 */
+ 		if (image_is_dynamic (m_class_get_image (klass)))
+ 			return (t1->byref << 6) | mono_metadata_str_hash (m_class_get_name (klass));
+-		return ((hash << 5) - hash) ^ mono_metadata_str_hash (m_class_get_name (klass));
++		/*
++		 * A name alone isn't enough: nested classes often share theirs, and a program can have thousands of
++		 * classes called "id". Every generic type made from one of them would end up in the same bucket.
++		 */
++		return ((hash << 5) - hash) ^ mono_metadata_str_hash (m_class_get_name (klass)) ^ (m_class_get_type_token (klass) * 0x9E3779B1u);
+ 	}
+ 	case MONO_TYPE_PTR:
+ 		return ((hash << 5) - hash) ^ mono_metadata_type_hash (t1->data.type);
+ 	case MONO_TYPE_ARRAY:
+ 		return ((hash << 5) - hash) ^ mono_metadata_type_hash (m_class_get_byval_arg (t1->data.array->eklass));
+ 	case MONO_TYPE_GENERICINST:
+-		return ((hash << 5) - hash) ^ mono_generic_class_hash (t1->data.generic_class);
++	{
++		/* Types can be nested hundreds of levels deep here, so don't go through all of it every time */
++		MonoGenericClass *gclass = t1->data.generic_class;
++		if (!gclass->hash) {
++			guint h = mono_generic_class_hash (gclass);
++			gclass->hash = h ? h : 1;
++		}
++		return ((hash << 5) - hash) ^ gclass->hash;
++	}
+ 	case MONO_TYPE_VAR:
+ 	case MONO_TYPE_MVAR:
+ 		return ((hash << 5) - hash) ^ mono_metadata_generic_param_hash (t1->data.generic_param);
+@@ -7010,6 +7052,10 @@ mono_guid_to_string (const guint8 *guid)
+ char *
+ mono_guid_to_string_minimal (const guint8 *guid)
+ {
++	/* Libraries built on the fly have none. Printing a call stack with one of them in it must not be what stops the program. */
++	if (!guid)
++		return g_strdup ("00000000000000000000000000000000");
++
+ 	return g_strdup_printf ("%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x",
+ 				guid[3], guid[2], guid[1], guid[0],
+ 				guid[5], guid[4],
+diff --git a/mono/mini/mini-exceptions.c b/mono/mini/mini-exceptions.c
+index 91990ad..e96a81a 100644
+--- a/mono/mini/mini-exceptions.c
++++ b/mono/mini/mini-exceptions.c
+@@ -1033,10 +1033,110 @@ mono_exception_walk_trace_internal (MonoException *ex, MonoExceptionFrameWalk fu
+ 	return captured_has_traces || otherwise_has_traces;
+ }
+ 
++typedef struct {
++	MonoMethod *jmethod;	/* the compiled method */
++	MonoMethod *method;	/* the same with its actual type arguments */
++	gint32 native_offset;
++} CurrentFrame;
++
++/*
++ * The call stack of the current thread in one pass, with the same content as asking ves_icall_get_frame_info () for one frame after
++ * the other. That way starts at the top for each frame: 5000 steps for a stack of 100 frames. Programs that note where each
++ * database query came from spent a third of their time there.
++ */
++static MonoArray *
++get_current_trace (gint32 skip, MonoBoolean need_file_info)
++{
++	ERROR_DECL (error);
++	MonoDomain *domain = mono_domain_get ();
++	MonoJitTlsData *jit_tls = mono_tls_get_jit_tls ();
++	MonoLMF *lmf = mono_get_lmf ();
++	MonoContext ctx, new_ctx;
++	StackFrameInfo frame;
++	Unwinder unwinder;
++	CurrentFrame buffer [256], *frames = buffer;
++	int i, len = 0, size = 256;
++	MonoArray *res = NULL;
++
++	MONO_ARCH_CONTEXT_DEF;
++
++	mono_arch_flush_register_windows ();
++	MONO_INIT_CONTEXT_FROM_FUNC (&ctx, get_current_trace);
++
++	unwinder_init (&unwinder);
++
++	new_ctx = ctx;
++	while (TRUE) {
++		MonoMethod *jmethod;
++
++		ctx = new_ctx;
++		if (!unwinder_unwind_frame (&unwinder, domain, jit_tls, NULL, &ctx, &new_ctx, NULL, &lmf, NULL, &frame))
++			break;
++		if (frame.type != FRAME_TYPE_MANAGED && frame.type != FRAME_TYPE_INTERP)
++			continue;
++		/* The skip count passed by the caller depends on us not filtering out MANAGED_TO_NATIVE */
++		jmethod = jinfo_get_method (frame.ji);
++		if (jmethod->wrapper_type != MONO_WRAPPER_NONE && jmethod->wrapper_type != MONO_WRAPPER_DYNAMIC_METHOD && jmethod->wrapper_type != MONO_WRAPPER_MANAGED_TO_NATIVE)
++			continue;
++		if (skip-- > 0)
++			continue;
++		if (len == size) {
++			CurrentFrame *larger = g_new (CurrentFrame, 2 * size);
++			memcpy (larger, frames, size * sizeof (CurrentFrame));
++			if (frames != buffer)
++				g_free (frames);
++			frames = larger;
++			size *= 2;
++		}
++		if (frame.type == FRAME_TYPE_INTERP) {
++			frames [len].jmethod = frame.method;
++			frames [len].method = frame.actual_method;
++		} else {
++			frames [len].jmethod = jmethod;
++			frames [len].method = get_method_from_stack_frame (frame.ji, get_generic_info_from_stack_frame (frame.ji, &ctx));
++		}
++		frames [len++].native_offset = frame.native_offset;
++	}
++
++	res = mono_array_new_checked (domain, mono_defaults.stack_frame_class, len, error);
++	for (i = 0; i < len && is_ok (error); i++) {
++		MonoDebugSourceLocation *location;
++		MonoReflectionMethod *rm;
++		MonoStackFrame *sf = (MonoStackFrame *)mono_object_new_checked (domain, mono_defaults.stack_frame_class, error);
++		if (!is_ok (error))
++			break;
++		mono_array_setref_internal (res, i, sf);
++		rm = mono_method_get_object_checked (domain, frames [i].method, NULL, error);
++		if (!is_ok (error))
++			break;
++		MONO_OBJECT_SETREF_INTERNAL (sf, method, rm);
++		sf->native_offset = frames [i].native_offset;
++		location = mono_debug_lookup_source_location (frames [i].jmethod, frames [i].native_offset, domain);
++		if (location) {
++			sf->il_offset = location->il_offset;
++			if (need_file_info && location->source_file) {
++				MonoString *filename = mono_string_new_checked (domain, location->source_file, error);
++				if (is_ok (error))
++					MONO_OBJECT_SETREF_INTERNAL (sf, filename, filename);
++				sf->line = location->row;
++				sf->column = location->column;
++			}
++			mono_debug_free_source_location (location);
++		}
++	}
++	if (frames != buffer)
++		g_free (frames);
++	return mono_error_set_pending_exception (error) ? NULL : res;
++}
++
+ MonoArray *
+ ves_icall_get_trace (MonoException *exc, gint32 skip, MonoBoolean need_file_info)
+ {
+ 	ERROR_DECL (error);
++
++	if (!exc)
++		return get_current_trace (skip, need_file_info);
++
+ 	MonoDomain *domain = mono_domain_get ();
+ 	MonoArray *res;
+ 	MonoArray *ta = exc->trace_ips;
+@@ -2535,6 +2635,23 @@ mono_get_exception_runtime_wrapped_checked (MonoObject *wrapped_exception_raw, M
+ 	HANDLE_FUNCTION_RETURN_OBJ (ret);
+ }
+ 
++/*
++ * .NET's Marshal.GetExceptionPointers () and GetExceptionCode () tell clean-up code whether it runs because of an exception.
++ * One entry for every finally or fault block that the second pass is running on this thread.
++ */
++typedef struct _MonoUnwindEntry {
++	struct _MonoUnwindEntry *outer;
++} MonoUnwindEntry;
++
++MONO_API gpointer mono_acu_unwinding (void);
++
++gpointer
++mono_acu_unwinding (void)
++{
++	MonoJitTlsData *jit_tls = mono_tls_get_jit_tls ();
++	return jit_tls ? jit_tls->unwinding : NULL;
++}
++
+ /**
+  * mono_handle_exception_internal:
+  * \param ctx saved processor state
+@@ -2952,6 +3069,9 @@ mono_handle_exception_internal (MonoContext *ctx, MonoObject *obj, gboolean resu
+ 					} else {
+ 						MONO_CONTEXT_SET_IP (ctx, ei->handler_start);
+ 					}
++					/* An exception that came out of clean-up code and is caught further out ends that clean-up */
++					while (jit_tls->unwinding && (gsize)jit_tls->unwinding < (gsize)MONO_CONTEXT_GET_SP (ctx))
++						jit_tls->unwinding = jit_tls->unwinding->outer;
+ 					mono_set_lmf (lmf);
+ #ifndef DISABLE_PERFCOUNTERS
+ 					mono_atomic_fetch_add_i32 (&mono_perfcounters->exceptions_depth, frame_count);
+@@ -3023,7 +3143,11 @@ mono_handle_exception_internal (MonoContext *ctx, MonoObject *obj, gboolean resu
+ 								return 0;
+ 							}
+ 						} else {
++							MonoUnwindEntry entry;
++							entry.outer = jit_tls->unwinding;
++							jit_tls->unwinding = &entry;
+ 							call_filter (ctx, ei->handler_start);
++							jit_tls->unwinding = entry.outer;
+ 						}
+ 					}
+ 				}
+diff --git a/mono/mini/mini-runtime.h b/mono/mini/mini-runtime.h
+index ebe6f60..faf3dc0 100644
+--- a/mono/mini/mini-runtime.h
++++ b/mono/mini/mini-runtime.h
+@@ -123,6 +123,12 @@ struct MonoJitTlsData {
+ 	 */
+ 	MonoImage *calling_image;
+ 
++	/*
++	 * Clean-up code (finally and fault blocks) that runs right now because of an exception, innermost first.
++	 * The entries lie on the stack, see mono_acu_unwinding ().
++	 */
++	struct _MonoUnwindEntry *unwinding;
++
+ 	/*
+ 	 * The stack frame "high water mark" for ThreadAbortExceptions.
+ 	 * We will rethrow the exception upon exiting a catch clause that's
+diff --git a/mono/mini/mini-trampolines.c b/mono/mini/mini-trampolines.c
+index 3d507bf..6398017 100644
+--- a/mono/mini/mini-trampolines.c
++++ b/mono/mini/mini-trampolines.c
+@@ -413,6 +413,16 @@ mini_add_method_trampoline (MonoMethod *m, gpointer compiled_method, gboolean ad
+ 	return addr;
+ }
+ 
++/*
++ * A slot belongs to the domain its vtable was made for. mono_domain_owns_vtable_slot () answers the same question by going
++ * through all memory blocks of the domain, and a big program has hundreds of thousands of them.
++ */
++static gboolean
++owns_vtable_slot (MonoVTable *vt, gpointer slot)
++{
++	return vt ? vt->domain == mono_domain_get () : mono_domain_owns_vtable_slot (mono_domain_get (), slot);
++}
++
+ /**
+  * common_call_trampoline:
+  *
+@@ -510,7 +520,7 @@ common_call_trampoline (host_mgreg_t *regs, guint8 *code, MonoMethod *m, MonoVTa
+ 				/*
+ 				 * We found AOT compiled code for the method, skip the rest.
+ 				 */
+-				if (mono_domain_owns_vtable_slot (mono_domain_get (), vtable_slot))
++				if (owns_vtable_slot (vt, vtable_slot))
+ 					*vtable_slot = addr;
+ 
+ 				return mono_create_ftnptr (mono_domain_get (), addr);
+@@ -694,7 +704,7 @@ common_call_trampoline (host_mgreg_t *regs, guint8 *code, MonoMethod *m, MonoVTa
+ 	vtable_slot = orig_vtable_slot;
+ 
+ 	if (vtable_slot) {
+-		if (vtable_slot_to_patch && (mono_aot_is_got_entry (code, (guint8*)vtable_slot_to_patch) || mono_domain_owns_vtable_slot (mono_domain_get (), vtable_slot_to_patch))) {
++		if (vtable_slot_to_patch && (mono_aot_is_got_entry (code, (guint8*)vtable_slot_to_patch) || owns_vtable_slot (vt, vtable_slot_to_patch))) {
+ 			g_assert (*vtable_slot_to_patch);
+ 			*vtable_slot_to_patch = mono_get_addr_from_ftnptr (addr);
+ 		}
+@@ -827,7 +837,7 @@ mono_vcall_trampoline (host_mgreg_t *regs, guint8 *code, int slot, guint8 *tramp
+ 		addr = mono_aot_get_method_from_vt_slot (mono_domain_get (), vt, slot, error);
+ 		goto_if_nok (error, leave);
+ 		if (addr && !m_class_is_valuetype (vt->klass)) {
+-			if (mono_domain_owns_vtable_slot (mono_domain_get (), vtable_slot))
++			if (owns_vtable_slot (vt, vtable_slot))
+ 				*vtable_slot = addr;
+ 
+ 			res = mono_create_ftnptr (mono_domain_get (), addr);
+diff --git a/mono/mini/type-checking.c b/mono/mini/type-checking.c
+index 8e3211f..10ecb4a 100644
+--- a/mono/mini/type-checking.c
++++ b/mono/mini/type-checking.c
+@@ -134,6 +134,14 @@ mini_emit_interface_bitmap_check (MonoCompile *cfg, int intf_bit_reg, int base_r
+ {
+ 	int ibitmap_reg = alloc_preg (cfg);
+ #ifdef COMPRESSED_INTERFACE_BITMAP
++	if (!cfg->compile_aot && m_class_get_interface_id (klass) < MONO_INTERFACE_DENSE_IDS) {
++		/* The first ids have a plain bitmap in the compact form as well */
++		int dense_byte_reg = alloc_preg (cfg);
++		MONO_EMIT_NEW_LOAD_MEMBASE (cfg, ibitmap_reg, base_reg, offset);
++		MONO_EMIT_NEW_LOAD_MEMBASE_OP (cfg, OP_LOADI1_MEMBASE, dense_byte_reg, ibitmap_reg, m_class_get_interface_id (klass) >> 3);
++		MONO_EMIT_NEW_BIALU_IMM (cfg, OP_AND_IMM, intf_bit_reg, dense_byte_reg, 1 << (m_class_get_interface_id (klass) & 7));
++		return;
++	}
+ 	MonoInst *args [2];
+ 	MonoInst *res, *ins;
+ 	NEW_LOAD_MEMBASE (cfg, ins, OP_LOAD_MEMBASE, ibitmap_reg, base_reg, offset);
+diff --git a/mono/sgen/sgen-gc.c b/mono/sgen/sgen-gc.c
+index 9071837..b233bfc 100644
+--- a/mono/sgen/sgen-gc.c
++++ b/mono/sgen/sgen-gc.c
+@@ -3145,11 +3145,22 @@ sgen_gc_collection_count (int generation)
+ size_t
+ sgen_gc_get_used_size (void)
+ {
++	static gint64 major, when;
++	static int collections;
+ 	gint64 tot = 0;
+ 	LOCK_GC;
+ 	tot = sgen_los_memory_usage;
+ 	tot += sgen_nursery_section->end_data - sgen_nursery_section->data;
+-	tot += sgen_major_collector.get_used_size ();
++	/*
++	 * This one looks at every block of the heap: many milliseconds when it is large, and nobody can allocate meanwhile. Programs that
++	 * watch their memory ask all the time, so it is done once per second and after each major collection.
++	 */
++	if (!when || mono_msec_ticks () - when >= 1000 || collections != mono_atomic_load_i32 (&mono_gc_stats.major_gc_count)) {
++		major = sgen_major_collector.get_used_size ();
++		when = mono_msec_ticks ();
++		collections = mono_atomic_load_i32 (&mono_gc_stats.major_gc_count);
++	}
++	tot += major;
+ 	/* FIXME: account for pinned objects */
+ 	UNLOCK_GC;
+ 	return tot;

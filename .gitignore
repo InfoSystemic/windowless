@@ -1,0 +1,12 @@
+# everything a sandbox needs at run time: databases, passwords, your Acumatica files
+state/
+*.msi
+
+# built things and leftovers
+runtime/core/built/
+runtime/sysweb/built/
+*.dll
+*.so
+__pycache__/
+*.pyc
+*.log

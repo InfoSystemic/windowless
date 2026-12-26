@@ -1,0 +1,10 @@
+# two sandboxes share their files (hard links): what one of them changes must not appear in the other
+S=/tmp/s; mkdir -p $S/one; cd $S/one; for f in rewrite append middle time copyover delete source shorter read upper attributes node nodeappend; do echo "original $f, some text" > $f.txt; touch -d '2024-05-06 07:08:09.123456789' $f.txt; done; cp -al $S/one $S/two; cd /tmp
+sum() { (cd $S/one && for f in *; do echo "$f $(md5sum < $f | cut -c1-32) $(stat -c '%y %a' $f)"; done); }; sum > /tmp/before; cp /t/web/shared.cs . && mono /usr/lib/mono/4.5/mcs.exe -nologo shared.cs || exit 1
+MONO_IOMAP=drive LD_PRELOAD=/opt/acu-host/libwinfs.so WINFS_ROOTS=$S mono shared.exe; LD_PRELOAD=/opt/acu-host/libwinfs.so WINFS_ROOTS=$S node -e 'const f=require("fs");f.writeFileSync("/tmp/s/two/node.txt","new");f.appendFileSync("/tmp/s/two/nodeappend.txt","more")'
+ok=0; bad=0; r() { if [ "$2" = "$3" ]; then ok=$((ok+1)); echo "ok    $1: $2"; else bad=$((bad+1)); echo "WRONG $1: wanted $2 got $3"; fi; }
+sum > /tmp/after; r "the first one is as it was" "same" "$(diff /tmp/before /tmp/after > /tmp/d && echo same || head -4 /tmp/d | tr '\n' '|')"; cd $S/two
+r "rewritten" "new" "$(cat rewrite.txt)"; r "appended" "original append, some text  and more" "$(tr '\n' ' ' < append.txt)"; r "changed in the middle" "orXginal middle, some text" "$(cat middle.txt)"; r "time set" "2020-01-02 03:04:05" "$(TZ=UTC stat -c %y time.txt | cut -c1-19)"
+r "copied over" "original source, some text" "$(cat copyover.txt)"; r "deleted" "gone" "$([ -e delete.txt ] || echo gone)"; r "moved" "original source, some text" "$(cat moved.txt)"; r "cut short" "ori" "$(cat shorter.txt)"; r "name in capitals" "new, 1 file" "$(cat upper.txt), $(ls | grep -ic '^upper') file"
+r "only read: still shared" "2" "$(stat -c %h read.txt)"; r "written by Node" "new" "$(cat node.txt)"; r "appended by Node" "original nodeappend, some text more" "$(tr '\n' ' ' < nodeappend.txt)"; r "unchanged text keeps its time" "2024-05-06 07:08:09.123456789" "$(stat -c %y read.txt | cut -c1-29)"
+r "no leftovers" "0" "$(ls -A | grep -c '\.own')"; echo "$ok ok, $bad wrong"

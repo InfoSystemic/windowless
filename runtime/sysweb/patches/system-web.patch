@@ -1,0 +1,4399 @@
+diff --git a/mcs/class/System.Web.Extensions/System.Web.Handlers/ScriptModule.cs b/mcs/class/System.Web.Extensions/System.Web.Handlers/ScriptModule.cs
+index fc53ba0b..06bd5260 100644
+--- a/mcs/class/System.Web.Extensions/System.Web.Handlers/ScriptModule.cs
++++ b/mcs/class/System.Web.Extensions/System.Web.Handlers/ScriptModule.cs
+@@ -74,7 +74,9 @@ public class ScriptModule : IHttpModule
+ 			if (currentHandler == null)
+ 				return;
+ 			Type pageType = currentHandler.GetType ();
+-			if (typeof (Page).IsAssignableFrom (pageType) && !String.IsNullOrEmpty (contentType) && contentType.StartsWith ("application/json", StringComparison.OrdinalIgnoreCase)) {
++			// "/page.aspx/Method" calls a method of the page. Without a method it is a request for the page, whatever its content type
++			// says: a browser keeps the headers when a script's request is sent on to the sign-in page.
++			if (typeof (Page).IsAssignableFrom (pageType) && !String.IsNullOrEmpty (request.PathInfo) && !String.IsNullOrEmpty (contentType) && contentType.StartsWith ("application/json", StringComparison.OrdinalIgnoreCase)) {
+ 				IHttpHandler h = RestHandler.GetHandler (context, pageType, request.FilePath);
+ 				h.ProcessRequest (context);
+ 				app.CompleteRequest ();
+diff --git a/mcs/class/System.Web.Extensions/System.Web.Script.Services/LogicalTypeInfo.cs b/mcs/class/System.Web.Extensions/System.Web.Script.Services/LogicalTypeInfo.cs
+index 70c16ebe..d09eb6aa 100644
+--- a/mcs/class/System.Web.Extensions/System.Web.Script.Services/LogicalTypeInfo.cs
++++ b/mcs/class/System.Web.Extensions/System.Web.Script.Services/LogicalTypeInfo.cs
+@@ -389,12 +389,30 @@ public AsmxLogicalMethodInfo (LogicalTypeInfo typeInfo, MethodInfo method)
+ 			{
+ 				var ret = new Dictionary <string, object> ();
+ 
+-				for (int i = nvc.Count - 1; i >= 0; i--)
+-					ret.Add (nvc.GetKey (i), nvc.Get (i));
++				for (int i = nvc.Count - 1; i >= 0; i--) {
++					string key = nvc.GetKey (i);
++					if (key != null)
++						ret.Add (key, FromAddress (nvc.Get (i)));
++				}
+ 
+ 				return ret;
+ 			}
+ 
++			// Values in an address are written as JSON, like those in the body of a request: "text", 5, true, [1, null]
++			static object FromAddress (string value)
++			{
++				value = value == null ? String.Empty : value.Trim ();
++				if (value.Length == 0 || value == "null")
++					return null;
++				try {
++					return JavaScriptSerializer.DefaultSerializer.DeserializeObjectInternal (value);
++				} catch (ArgumentException) {
++					return value;
++				} catch (InvalidOperationException) {
++					return value;
++				}
++			}
++
+ 			public override void Invoke (HttpRequest request, HttpResponse response) {
+ 				var writer = response.Output;
+ 				IDictionary<string, object> @params = BuildInvokeParameters (request);
+@@ -421,7 +439,11 @@ public AsmxLogicalMethodInfo (LogicalTypeInfo typeInfo, MethodInfo method)
+ 
+ 				object target = MethodInfo.IsStatic ? null : Activator.CreateInstance (_typeInfo._type);
+ 				object result = MethodInfo.Invoke (target, pp);
+-				if (_xmlSer != null) {
++				string text = result as string;
++				if (text != null && ScriptMethod.ResponseFormat == ResponseFormat.Xml && !ScriptMethod.XmlSerializeString) {
++					// "XML" and a text: it goes out as it is, whatever type the method declares. Many methods return ready-made JSON this way.
++					writer.Write (text);
++				} else if (_xmlSer != null) {
+ 					XmlTextWriter xwriter = new XmlTextWriter (writer);
+ 					xwriter.Formatting = Formatting.None;
+ 					_xmlSer.Serialize (xwriter, result);
+diff --git a/mcs/class/System.Web.Extensions/System.Web.Script.Services/RestHandler.cs b/mcs/class/System.Web.Extensions/System.Web.Script.Services/RestHandler.cs
+index 7b1b60cb..5f34e54d 100644
+--- a/mcs/class/System.Web.Extensions/System.Web.Script.Services/RestHandler.cs
++++ b/mcs/class/System.Web.Extensions/System.Web.Script.Services/RestHandler.cs
+@@ -71,20 +71,22 @@ sealed class ReadOnlySessionWrapperHandler : SessionWrapperHandler, IReadOnlySes
+ 		sealed class ExceptionSerializer
+ 		{
+ 			readonly Exception _e;
+-			public ExceptionSerializer (Exception e) {
++			readonly bool _hide;
++			public ExceptionSerializer (Exception e, bool hide) {
+ 				_e = e;
++				_hide = hide;
+ 			}
+ 
+ 			public string Message {
+-				get { return _e.Message; }
++				get { return _hide ? "There was an error processing the request." : _e.Message; }
+ 			}
+ 
+ 			public string StackTrace {
+-				get { return _e.StackTrace; }
++				get { return _hide ? String.Empty : _e.StackTrace; }
+ 			}
+ 
+ 			public string ExceptionType {
+-				get { return _e.GetType ().FullName; }
++				get { return _hide ? String.Empty : _e.GetType ().FullName; }
+ 			}			
+ 		}
+ 
+@@ -144,11 +146,18 @@ sealed class ExceptionSerializer
+ 			try {
+ 				_logicalMethodInfo.Invoke (request, response);
+ 			}
+-			catch (TargetInvocationException e) {
++			catch (System.Threading.ThreadAbortException) {
++				throw;	// the method has ended the answer itself
++			}
++			catch (Exception e) {
++				// The caller is a script: it gets every failure as JSON, also when a value does not fit its parameter
++				if (e is TargetInvocationException && e.InnerException != null)
++					e = e.InnerException;
++				response.ClearContent ();
+ 				response.AddHeader ("jsonerror", "true");
+ 				response.ContentType = "application/json";
+ 				response.StatusCode = 500;
+-				JavaScriptSerializer.DefaultSerializer.Serialize (new ExceptionSerializer (e.GetBaseException ()), response.Output);
++				JavaScriptSerializer.DefaultSerializer.Serialize (new ExceptionSerializer (e, context.IsCustomErrorEnabled), response.Output);
+ 				response.End ();
+ 			}
+ 		}
+diff --git a/mcs/class/System.Web/System.Web.Caching/Cache.cs b/mcs/class/System.Web/System.Web.Caching/Cache.cs
+index 1e731595..3c72436f 100644
+--- a/mcs/class/System.Web/System.Web.Caching/Cache.cs
++++ b/mcs/class/System.Web/System.Web.Caching/Cache.cs
+@@ -63,9 +63,9 @@ public sealed class Cache: IEnumerable
+ 		// boolean flag. Once CERs are supported we can use the boolean flag reliably.
+ 		ReaderWriterLockSlim cacheLock;
+ 		CacheItemLRU cache;
+-		CacheItemPriorityQueue timedItems;
++		const int SWEEP = 20000; // milliseconds between two looks for items whose time is up, the same as in the .NET Framework
+ 		Timer expirationTimer;
+-		long expirationTimerPeriod = 0;
++		int expiring;
+ 		Cache dependencyCache;
+ 		bool? disableExpiration;
+ 		long privateBytesLimit = -1;
+@@ -150,9 +150,6 @@ CacheItem RemoveCacheItem (string key)
+ 			if (ret == null)
+ 				return null;
+ 			
+-			if (timedItems != null)
+-				timedItems.OnItemDisable (ret);
+-			
+ 			ret.Disabled = true;
+ 			cache.Remove (key);
+ 			
+@@ -181,57 +178,38 @@ public object Add (string key, object value, CacheDependency dependencies, DateT
+ 		
+ 		public object Get (string key)
+ 		{
++			CacheItem gone = null;
++			CacheItemRemovedReason reason = CacheItemRemovedReason.Expired;
+ 			try {
+ 				cacheLock.EnterUpgradeableReadLock ();
+ 				CacheItem it = cache [key];
+ 				if (it == null)
+ 					return null;
+-				
+-				if (it.Dependency != null && it.Dependency.HasChanged) {
+-					try {
+-						cacheLock.EnterWriteLock ();
+-						if (!NeedsUpdate (it, CacheItemUpdateReason.DependencyChanged, false))
+-							Remove (it.Key, CacheItemRemovedReason.DependencyChanged, false, true);
+-					} finally {
+-						// See comment at the top of the file, above cacheLock declaration
+-						cacheLock.ExitWriteLock ();
+-					}
+-					
+-					return null;
+-				}
+ 
+-				if (!DisableExpiration) {
+-					if (it.SlidingExpiration != NoSlidingExpiration) {
+-						it.AbsoluteExpiration = DateTime.Now + it.SlidingExpiration;
+-						// Cast to long is ok since we know that sliding expiration
+-						// is less than 365 days (31536000000ms)
+-						long remaining = (long)it.SlidingExpiration.TotalMilliseconds;
+-						it.ExpiresAt = it.AbsoluteExpiration.Ticks;
+-						
+-						if (expirationTimer != null && (expirationTimerPeriod == 0 || expirationTimerPeriod > remaining)) {
+-							expirationTimerPeriod = remaining;
+-							expirationTimer.Change (expirationTimerPeriod, expirationTimerPeriod);
+-						}
+-					
+-					} else if (DateTime.Now >= it.AbsoluteExpiration) {
+-						try {
+-							cacheLock.EnterWriteLock ();
+-							if (!NeedsUpdate (it, CacheItemUpdateReason.Expired, false))
+-								Remove (key, CacheItemRemovedReason.Expired, false, true);
+-						} finally {
+-							// See comment at the top of the file, above cacheLock declaration
+-							cacheLock.ExitWriteLock ();
+-						}
+-
+-						return null;
+-					}
++				if (it.Dependency != null && it.Dependency.HasChanged)
++					reason = CacheItemRemovedReason.DependencyChanged;
++				else if (DisableExpiration)
++					return it.Value;
++				else if (it.SlidingExpiration != NoSlidingExpiration) {
++					it.AbsoluteExpiration = DateTime.Now + it.SlidingExpiration;
++					return it.Value;
++				} else if (DateTime.Now < it.AbsoluteExpiration)
++					return it.Value;
++
++				try {
++					cacheLock.EnterWriteLock ();
++					if (!NeedsUpdate (it, reason == CacheItemRemovedReason.Expired ? CacheItemUpdateReason.Expired : CacheItemUpdateReason.DependencyChanged, false))
++						gone = RemoveCacheItem (key);
++				} finally {
++					// See comment at the top of the file, above cacheLock declaration
++					cacheLock.ExitWriteLock ();
+ 				}
+-				
+-				return it.Value;
+ 			} finally {
+ 				// See comment at the top of the file, above cacheLock declaration
+ 				cacheLock.ExitUpgradeableReadLock ();
+ 			}
++			Finish (key, gone, reason, true);
++			return null;
+ 		}
+ 		
+ 		public void Insert (string key, object value)
+@@ -331,21 +309,8 @@ internal void SetItemTimeout (string key, DateTime absoluteExpiration, TimeSpan
+ 				}
+ 				
+ 				ci.LastChange = DateTime.Now;
+-				if (!disableExpiration && ci.AbsoluteExpiration != NoAbsoluteExpiration) {
+-					bool enqueue;
+-					if (ci.IsTimedItem) {
+-						enqueue = UpdateTimedItem (ci);
+-						if (!enqueue)
+-							UpdateTimerPeriod (ci);
+-					} else
+-						enqueue = true;
+-
+-					if (enqueue) {
+-						ci.IsTimedItem = true;
+-						EnqueueTimedItem (ci);
+-					}
+-					
+-				}
++				if (!disableExpiration && ci.AbsoluteExpiration != NoAbsoluteExpiration && expirationTimer == null)
++					expirationTimer = new Timer (new TimerCallback (ExpireItems), null, SWEEP, SWEEP);
+ 			} finally {
+ 				if (doLock) {
+ 					// See comment at the top of the file, above cacheLock declaration
+@@ -354,49 +319,6 @@ internal void SetItemTimeout (string key, DateTime absoluteExpiration, TimeSpan
+ 			}
+ 		}
+ 
+-		// MUST be called with cache lock held
+-		bool UpdateTimedItem (CacheItem item)
+-		{
+-			if (timedItems == null)
+-				return true;
+-
+-			item.ExpiresAt = item.AbsoluteExpiration.Ticks;
+-			return !timedItems.Update (item);
+-		}
+-
+-		// MUST be called with cache lock held
+-		void UpdateTimerPeriod (CacheItem item)
+-		{
+-			if (timedItems == null)
+-				timedItems = new CacheItemPriorityQueue ();
+-
+-			long remaining = Math.Max (0, (long)(item.AbsoluteExpiration - DateTime.Now).TotalMilliseconds);
+-			item.ExpiresAt = item.AbsoluteExpiration.Ticks;
+-			
+-			if (remaining > 4294967294)
+-				// Maximum due time for timer
+-				// Item will expire properly anyway, as the timer will be
+-				// rescheduled for the item's expiration time once that item is
+-				// bubbled to the top of the priority queue.
+-				remaining = 4294967294;
+-
+-			if (expirationTimer != null && expirationTimerPeriod <= remaining)
+-				return;
+-			expirationTimerPeriod = remaining;
+-
+-			if (expirationTimer == null)
+-				expirationTimer = new Timer (new TimerCallback (ExpireItems), null, expirationTimerPeriod, expirationTimerPeriod);
+-			else
+-				expirationTimer.Change (expirationTimerPeriod, expirationTimerPeriod);
+-		}
+-		
+-		// MUST be called with cache lock held
+-		void EnqueueTimedItem (CacheItem item)
+-		{
+-			UpdateTimerPeriod (item);
+-			timedItems.Enqueue (item);
+-		}
+-
+ 		public object Remove (string key)
+ 		{
+ 			return Remove (key, CacheItemRemovedReason.Removed, true, true);
+@@ -417,6 +339,12 @@ internal object Remove (string key, CacheItemRemovedReason reason, bool doLock,
+ 				}
+ 			}
+ 
++			return Finish (key, it, reason, invokeCallback);
++		}
++
++		// The rest of a removal. It needs no lock, and those who want to know about it may well use the cache themselves.
++		object Finish (string key, CacheItem it, CacheItemRemovedReason reason, bool invokeCallback)
++		{
+ 			object ret = null;
+ 			if (it != null) {
+ 				if (it.Dependency != null) {
+@@ -532,58 +460,32 @@ bool NeedsUpdate (CacheItem item, CacheItemUpdateReason reason, bool needLock)
+ 			}
+ 		}
+ 		
++		// Takes out everything whose time is up. (What somebody asks for after its time is taken out right then, see Get.)
+ 		void ExpireItems (object data)
+ 		{
+-			DateTime now = DateTime.Now;
+-			CacheItem item = null;
+-
+-			expirationTimer.Change (Timeout.Infinite, Timeout.Infinite);
++			if (Interlocked.Exchange (ref expiring, 1) != 0)
++				return;		// those who are told about it are still busy
+ 			try {
+-				cacheLock.EnterWriteLock ();
+-				while (true) {
+-					item = timedItems.Peek ();
+-					
+-					if (item == null) {
+-						if (timedItems.Count == 0)
+-							break;
+-						
+-						timedItems.Dequeue ();
+-						continue;
+-					}
+-						
+-					if (!item.Disabled && item.ExpiresAt > now.Ticks)
+-						break;
+-					
+-					if (item.Disabled) {
+-						item = timedItems.Dequeue ();
+-						continue;
++				DateTime now = DateTime.Now;
++				var gone = new List <KeyValuePair <string, CacheItem>> ();
++				try {
++					cacheLock.EnterWriteLock ();
++					foreach (CacheItem it in cache.SelectItems (i => i != null && i.AbsoluteExpiration <= now)) {
++						string key = it.Key;
++						if (!NeedsUpdate (it, CacheItemUpdateReason.Expired, false) && RemoveCacheItem (key) != null)
++							gone.Add (new KeyValuePair <string, CacheItem> (key, it));
+ 					}
+-
+-					item = timedItems.Dequeue ();
+-					if (item != null)
+-						if (!NeedsUpdate (item, CacheItemUpdateReason.Expired, false))
+-							Remove (item.Key, CacheItemRemovedReason.Expired, false, true);
++				} finally {
++					// See comment at the top of the file, above cacheLock declaration
++					cacheLock.ExitWriteLock ();
+ 				}
++				foreach (var pair in gone)
++					Finish (pair.Key, pair.Value, CacheItemRemovedReason.Expired, true);
+ 			} finally {
+-				// See comment at the top of the file, above cacheLock declaration
+-				cacheLock.ExitWriteLock ();
++				Volatile.Write (ref expiring, 0);
+ 			}
+-
+-			if (item != null) {
+-				long remaining = Math.Max (0, (long)(item.AbsoluteExpiration - now).TotalMilliseconds);
+-				if (remaining > 0 && (expirationTimerPeriod == 0 || expirationTimerPeriod > remaining)) {
+-					expirationTimerPeriod = remaining;
+-					expirationTimer.Change (expirationTimerPeriod, expirationTimerPeriod);
+-					return;
+-				}
+-				if (expirationTimerPeriod > 0)
+-					return;
+-			}
+-
+-			expirationTimer.Change (Timeout.Infinite, Timeout.Infinite);
+-			expirationTimerPeriod = 0;
+ 		}
+-		
++
+ 		internal void CheckDependencies ()
+ 		{
+ 			try {
+diff --git a/mcs/class/System.Web/System.Web.Compilation/AspGenerator.cs b/mcs/class/System.Web/System.Web.Compilation/AspGenerator.cs
+index 41c06816..6226f642 100644
+--- a/mcs/class/System.Web/System.Web.Compilation/AspGenerator.cs
++++ b/mcs/class/System.Web/System.Web.Compilation/AspGenerator.cs
+@@ -842,26 +842,13 @@ void CheckIfIncludeFileIsSecure (string filePath)
+ 			if (filePath == null || filePath.Length == 0)
+ 				return;
+ 			
+-			// a bit slow, but fully portable
+-			string newdir = null;
+-			Exception exception = null;
+-			try {
+-				string origdir = Directory.GetCurrentDirectory ();
+-				Directory.SetCurrentDirectory (Path.GetDirectoryName (filePath));
+-				newdir = Directory.GetCurrentDirectory ();
+-				Directory.SetCurrentDirectory (origdir);
+-				if (newdir [newdir.Length - 1] != '/')
+-					newdir += "/";
+-			} catch (DirectoryNotFoundException) {
+-				return; // will be converted into 404
+-			} catch (FileNotFoundException) {
+-				return; // as above
+-			} catch (Exception ex) {
+-				// better safe than sorry
+-				exception = ex;
+-			}
++			// The path is complete here, ".." is resolved. The current directory isn't used for this check: it belongs to
++			// the whole process, and other threads open files while a page is compiled.
++			string dir = Path.GetDirectoryName (filePath);
++			if (dir [dir.Length - 1] != Path.DirectorySeparatorChar)
++				dir += Path.DirectorySeparatorChar;
+ 
+-			if (exception != null || !StrUtils.StartsWith (newdir, HttpRuntime.AppDomainAppPath))
++			if (!StrUtils.StartsWith (dir, HttpRuntime.AppDomainAppPath))
+ 				throw new ParseException (Location, "Files above the application's root directory cannot be included.");
+ 		}
+ 
+@@ -1014,6 +1001,9 @@ static string GetIncludeFilePath (string basedir, string filename)
+ 			if (Path.DirectorySeparatorChar == '/')
+ 				filename = filename.Replace ("\\", "/");
+ 
++			if (filename.StartsWith ("~/", StringComparison.Ordinal))
++				return Path.GetFullPath (Path.Combine (HttpRuntime.AppDomainAppPath, filename.Substring (2)));
++
+ 			return Path.GetFullPath (Path.Combine (basedir, filename));
+ 		}
+ 
+diff --git a/mcs/class/System.Web/System.Web.Compilation/AspTokenizer.cs b/mcs/class/System.Web/System.Web.Compilation/AspTokenizer.cs
+index 42f91cf7..675e252a 100644
+--- a/mcs/class/System.Web/System.Web.Compilation/AspTokenizer.cs
++++ b/mcs/class/System.Web/System.Web.Compilation/AspTokenizer.cs
+@@ -352,9 +352,11 @@ int NextToken ()
+ 					return ReadAttValue (c);
+ 
+ 				if (inTag && is_identifier_start_character ((char) c)){
++					// A tag may name a class in an inner namespace: <px:Sub.Control>
++					bool tag_name = current_token == '<' || current_token == '/';
+ 					sb.Append ((char) c);
+ 					while ((c = sr.Peek ()) != -1) {
+-						if (!is_identifier_part_character ((char) c) && c != ':')
++						if (!is_identifier_part_character ((char) c) && c != ':' && !(tag_name && c == '.'))
+ 							break;
+ 						sb.Append ((char) read_char ());
+ 					}
+diff --git a/mcs/class/System.Web/System.Web.Compilation/BuildManager.cs b/mcs/class/System.Web/System.Web.Compilation/BuildManager.cs
+index 53fb1ca4..678b1afa 100644
+--- a/mcs/class/System.Web/System.Web.Compilation/BuildManager.cs
++++ b/mcs/class/System.Web/System.Web.Compilation/BuildManager.cs
+@@ -51,7 +51,7 @@
+ 
+ namespace System.Web.Compilation
+ {
+-	public sealed class BuildManager
++	public sealed partial class BuildManager
+ 	{
+ 		internal const string FAKE_VIRTUAL_PATH_PREFIX = "/@@MonoFakeVirtualPath@@";
+ 		const string BUILD_MANAGER_VIRTUAL_PATH_CACHE_PREFIX = "@@Build_Manager@@";
+@@ -1108,6 +1108,22 @@ public static ICollection GetReferencedAssemblies ()
+ 			return configReferencedAssemblies;
+ 		}
+ 		
++		// The comma between a type and its assembly, not one inside a list of type arguments or array dimensions
++		static int AssemblyNameComma (string typeName)
++		{
++			int depth = 0;
++			for (int i = 0; i < typeName.Length; i++) {
++				char c = typeName [i];
++				if (c == '[')
++					depth++;
++				else if (c == ']')
++					depth--;
++				else if (c == ',' && depth == 0)
++					return i;
++			}
++			return -1;
++		}
++
+ 		// The 2 GetType() overloads work on the global.asax, App_GlobalResources, App_WebReferences or App_Browsers
+ 		public static Type GetType (string typeName, bool throwOnError)
+ 		{
+@@ -1124,9 +1140,14 @@ public static Type GetType (string typeName, bool throwOnError, bool ignoreCase)
+ 			try {
+ 				string wantedAsmName;
+ 				string wantedTypeName;
+-				int comma = typeName.IndexOf (',');
++				int comma = AssemblyNameComma (typeName);
+ 
+ 				if (comma > 0 && comma < typeName.Length - 1) {
++					// A full name says where the type lives, so it need not be one of the site's own
++					ret = Type.GetType (typeName, false, ignoreCase);
++					if (ret != null)
++						return ret;
++
+ 					var aname = new AssemblyName (typeName.Substring (comma + 1));
+ 					wantedAsmName = aname.ToString ();
+ 					wantedTypeName = typeName.Substring (0, comma);
+diff --git a/mcs/class/System.Web/System.Web.Compilation/BuildProvider.cs b/mcs/class/System.Web/System.Web.Compilation/BuildProvider.cs
+index e9f81498..9668de28 100644
+--- a/mcs/class/System.Web/System.Web.Compilation/BuildProvider.cs
++++ b/mcs/class/System.Web/System.Web.Compilation/BuildProvider.cs
+@@ -153,6 +153,10 @@ public static void RegisterBuildProvider (string extension, Type providerType)
+ 			registeredBuildProviderTypes [extension] = providerType;
+ 		}
+ 
++		internal static ICollection <string> RegisteredExtensions {
++			get { return registeredBuildProviderTypes != null ? (ICollection <string>) registeredBuildProviderTypes.Keys : new string [0]; }
++		}
++
+ 		internal static Type GetProviderTypeForExtension (string extension)
+ 		{
+ 			if (String.IsNullOrEmpty (extension))
+diff --git a/mcs/class/System.Web/System.Web.Compilation/ClientBuildManager.cs b/mcs/class/System.Web/System.Web.Compilation/ClientBuildManager.cs
+index aaa491e9..297b8d50 100644
+--- a/mcs/class/System.Web/System.Web.Compilation/ClientBuildManager.cs
++++ b/mcs/class/System.Web/System.Web.Compilation/ClientBuildManager.cs
+@@ -34,8 +34,10 @@
+ using System.CodeDom.Compiler;
+ using System.ComponentModel;
+ using System.Collections;
++using System.Collections.Generic;
+ using System.Globalization;
+ using System.IO;
++using System.Reflection;
+ using System.Web;
+ using System.Web.Hosting;
+ using System.Web.Util;
+@@ -300,22 +302,68 @@ public bool IsCodeAssembly (string assemblyName)
+ 			throw new NotImplementedException ();
+ 		}
+ 
+-		[MonoTODO ("Not implemented")]
+ 		public void PrecompileApplication ()
+ 		{
+-			throw new NotImplementedException ();
++			PrecompileApplication (null, false);
+ 		}
+ 
+-		[MonoTODO ("Not implemented")]
+ 		public void PrecompileApplication (ClientBuildManagerCallback callback)
+ 		{
+-			throw new NotImplementedException ();
++			PrecompileApplication (callback, false);
+ 		}
+ 
+-		[MonoTODO ("Not implemented")]
++		// .NET compiles everything in a copy of the site here, to find mistakes before they reach users. Mono compiles a page when it is
++		// first opened, so mistakes in pages show then, and the message says so. What is tried here is the part most mistakes are in: the
++		// folders with code files a program registered a build step of its own for (BuildProvider.RegisterBuildProvider).
++		[MonoTODO ("Doesn't compile pages")]
+ 		public void PrecompileApplication (ClientBuildManagerCallback callback, bool forceCleanBuild)
+ 		{
+-			throw new NotImplementedException ();
++			if (callback != null)
++				callback.ReportProgress ("Code files are tried here, pages are not: a mistake in a page shows when it is opened.");
++			foreach (string extension in BuildProvider.RegisteredExtensions)
++				foreach (string file in Directory.GetFiles (phys_src_dir, "*" + extension, SearchOption.AllDirectories))
++					TryCode (Path.GetDirectoryName (file), callback);
++		}
++
++		void TryCode (string folder, ClientBuildManagerCallback callback)
++		{
++			string [] files = Directory.GetFiles (folder, "*.cs", SearchOption.AllDirectories);
++			if (files.Length == 0)
++				return;
++
++			// The libraries of the copy come first: an add-on may bring some of its own
++			var libraries = new Dictionary <string, string> (StringComparer.OrdinalIgnoreCase);
++			libraries ["mscorlib.dll"] = null;
++			string bin = Path.Combine (phys_src_dir, "Bin");
++			if (Directory.Exists (bin))
++				foreach (string file in Directory.GetFiles (bin, "*.dll")) {
++					try {
++						AssemblyName.GetAssemblyName (file);
++						libraries [Path.GetFileName (file)] = file;
++					} catch (BadImageFormatException) {
++						// not a .NET library
++					}
++				}
++			foreach (Assembly assembly in BuildManager.GetReferencedAssemblies ()) {
++				string file = assembly.IsDynamic ? null : assembly.Location;
++				if (!String.IsNullOrEmpty (file) && !libraries.ContainsKey (Path.GetFileName (file.Replace ('\\', '/'))))
++					libraries [Path.GetFileName (file.Replace ('\\', '/'))] = file;
++			}
++
++			string temp = Path.Combine (Path.GetTempPath (), "trial-" + Guid.NewGuid ().ToString ("N"));
++			Directory.CreateDirectory (temp);
++			try {
++				var options = new CompilerParameters { OutputAssembly = Path.Combine (temp, "trial.dll"), TempFiles = new TempFileCollection (temp) };
++				foreach (string file in libraries.Values)
++					if (file != null)
++						options.ReferencedAssemblies.Add (file);
++				CompilerResults results = new Microsoft.CSharp.CSharpCodeProvider ().CompileAssemblyFromFile (options, files);
++				if (callback != null)
++					foreach (CompilerError error in results.Errors)
++						callback.ReportCompilerError (error);
++			} finally {
++				Directory.Delete (temp, true);
++			}
+ 		}
+ 
+ 		public bool Unload ()
+diff --git a/mcs/class/System.Web/System.Web.Compilation/TemplateControlCompiler.cs b/mcs/class/System.Web/System.Web.Compilation/TemplateControlCompiler.cs
+index 7dab906c..28cdb859 100644
+--- a/mcs/class/System.Web/System.Web.Compilation/TemplateControlCompiler.cs
++++ b/mcs/class/System.Web/System.Web.Compilation/TemplateControlCompiler.cs
+@@ -292,7 +292,7 @@ void InitMethod (ControlBuilder builder, bool isTemplate, bool childrenAsPropert
+ 						pi = null;
+ 					}
+ 
+-					if (pi != null && pi.CanWrite) {
++					if (pi != null && pi.GetSetMethod () != null) {
+ 						// __ctrl.TemplateControl = this;
+ 						assign = new CodeAssignStatement ();
+ 						assign.Left = new CodePropertyReferenceExpression (ctrlVar, "TemplateControl");;
+@@ -718,7 +718,7 @@ static bool IsWritablePropertyOrField (MemberInfo member)
+ 				return false;
+ 
+ 			PropertyInfo subprop = (PropertyInfo) subpf;
+-			if (subprop.CanWrite == false)
++			if (subprop.GetSetMethod () == null)
+ 				return false;
+ 
+ 			bool is_bool = (subprop.PropertyType == typeof (bool));
+diff --git a/mcs/class/System.Web/System.Web.Configuration_2.0/HttpHandlerAction.cs b/mcs/class/System.Web/System.Web.Configuration_2.0/HttpHandlerAction.cs
+index c2841441..d9fd2c0f 100644
+--- a/mcs/class/System.Web/System.Web.Configuration_2.0/HttpHandlerAction.cs
++++ b/mcs/class/System.Web/System.Web.Configuration_2.0/HttpHandlerAction.cs
+@@ -204,21 +204,13 @@ internal bool PathMatches (string pathToMatch)
+ 
+ 					if (handlerPath.IndexOf ('*') == -1)
+ 						if (handlerPath [0] != '/')
+-						{
+-							HttpContext ctx = HttpContext.Current;
+-							HttpRequest req = ctx != null ? ctx.Request : null;
+-							string vpath = req != null ? req.BaseVirtualDir : HttpRuntime.AppDomainAppVirtualPath;
+-
+-							if (vpath == "/")
+-								vpath = String.Empty;
+-
+-							matchExact = String.Concat (vpath, "/", handlerPath);
+-						}
++							// "a/b.ashx" stands for that file in any folder of the site
++							matchExact = "/" + handlerPath;
+ 				}
+ 
+ 				if (matchExact != null)
+ 				{
+-					result = matchExact.Length == origPathToMatch.Length && StrUtils.EndsWith (origPathToMatch, matchExact, true);
++					result = StrUtils.EndsWith (origPathToMatch, matchExact, true);
+ 					if (result == true)
+ 						break;
+ 					else
+diff --git a/mcs/class/System.Web/System.Web.Configuration_2.0/MachineKeySection.cs b/mcs/class/System.Web/System.Web.Configuration_2.0/MachineKeySection.cs
+index 1ec33313..fc190d00 100644
+--- a/mcs/class/System.Web/System.Web.Configuration_2.0/MachineKeySection.cs
++++ b/mcs/class/System.Web/System.Web.Configuration_2.0/MachineKeySection.cs
+@@ -171,8 +171,11 @@ protected internal override void Reset (ConfigurationElement parentElement)
+ 			get { return WebConfigurationManager.GetSection ("system.web/machineKey") as MachineKeySection; }
+ 		}
+ 
+-		byte[] decryption_key;
+-		byte[] validation_key;
++		// Several requests at once may be the first ones. Whoever comes first prepares the keys, the others wait: the templates below
++		// serve one at a time, and nobody may get a key that is still being fitted to its algorithm.
++		readonly object keys = new object ();
++		volatile byte[] decryption_key;
++		volatile byte[] validation_key;
+ 		SymmetricAlgorithm decryption_template;
+ 		KeyedHashAlgorithm validation_template;
+ 
+@@ -193,23 +196,31 @@ internal SymmetricAlgorithm GetDecryptionAlgorithm ()
+ 
+ 		internal byte [] GetDecryptionKey ()
+ 		{
+-			if (decryption_key == null)
+-				SetDecryptionKey (DecryptionKey);
+-			return decryption_key;
++			byte[] key = decryption_key;
++			if (key != null)
++				return key;
++			lock (keys) {
++				if (decryption_key == null)
++					SetDecryptionKey (DecryptionKey);
++				return decryption_key;
++			}
+ 		}
+ 
+ 		void SetDecryptionKey (string key)
+ 		{
+-			if ((key == null) || key.StartsWith ("AutoGenerate")) {
+-				decryption_key = AutoGenerate (MachineKeyRegistryStorage.KeyType.Encryption);
+-			} else {
+-				try {
+-					decryption_key = MachineKeySectionUtils.GetBytes (key, key.Length);
+-					DecryptionTemplate.Key = decryption_key;
+-				}
+-				catch {
+-					decryption_key = null;
+-					throw new ArgumentException ("Invalid key length");
++			lock (keys) {
++				if ((key == null) || key.StartsWith ("AutoGenerate")) {
++					decryption_key = AutoGenerate (MachineKeyRegistryStorage.KeyType.Encryption);
++				} else {
++					try {
++						byte[] bytes = MachineKeySectionUtils.GetBytes (key, key.Length);
++						DecryptionTemplate.Key = bytes;
++						decryption_key = bytes;
++					}
++					catch {
++						decryption_key = null;
++						throw new ArgumentException ("Invalid key length");
++					}
+ 				}
+ 			}
+ 		}
+@@ -231,27 +242,36 @@ internal KeyedHashAlgorithm GetValidationAlgorithm ()
+ 
+ 		internal byte [] GetValidationKey ()
+ 		{
+-			if (validation_key == null)
+-				SetValidationKey (ValidationKey);
+-			return validation_key;
++			byte[] key = validation_key;
++			if (key != null)
++				return key;
++			lock (keys) {
++				if (validation_key == null)
++					SetValidationKey (ValidationKey);
++				return validation_key;
++			}
+ 		}
+ 
+ 		// key can be expended for HMAC - i.e. a small key, e.g. 32 bytes, is still accepted as valid
+ 		// the HMAC class already deals with keys larger than what it can use (digested to right size)
+ 		void SetValidationKey (string key)
+ 		{
+-			if ((key == null) || key.StartsWith ("AutoGenerate")) {
+-				validation_key = AutoGenerate (MachineKeyRegistryStorage.KeyType.Validation);
+-			} else {
++			lock (keys) {
++				if ((key == null) || key.StartsWith ("AutoGenerate")) {
++					validation_key = AutoGenerate (MachineKeyRegistryStorage.KeyType.Validation);
++					return;
++				}
++				byte[] bytes = null;
+ 				try {
+-					validation_key = MachineKeySectionUtils.GetBytes (key, key.Length);
+-					ValidationTemplate.Key = validation_key;
++					bytes = MachineKeySectionUtils.GetBytes (key, key.Length);
++					ValidationTemplate.Key = bytes;
++					validation_key = bytes;
+ 				}
+ 				catch (CryptographicException) {
+ 					// second chance, use the key length that the HMAC really wants
+ 					try {
+ 						byte[] expanded_key = new byte [ValidationTemplate.Key.Length];
+-						Array.Copy (validation_key, 0, expanded_key, 0, validation_key.Length);
++						Array.Copy (bytes, 0, expanded_key, 0, bytes.Length);
+ 						ValidationTemplate.Key = expanded_key;
+ 						validation_key = expanded_key;
+ 					}
+diff --git a/mcs/class/System.Web/System.Web.Configuration_2.0/WebConfigurationManager.cs b/mcs/class/System.Web/System.Web.Configuration_2.0/WebConfigurationManager.cs
+index 1f04e3d1..c1d142f4 100644
+--- a/mcs/class/System.Web/System.Web.Configuration_2.0/WebConfigurationManager.cs
++++ b/mcs/class/System.Web/System.Web.Configuration_2.0/WebConfigurationManager.cs
+@@ -99,7 +99,7 @@ static WebConfigurationManager ()
+ 			if (int.TryParse (Environment.GetEnvironmentVariable (CACHE_SIZE_OVERRIDING_KEY), out section_cache_size_override)) {
+ 				section_cache_size = section_cache_size_override;
+ 				size_overriden = true;
+-				Console.WriteLine ("WebConfigurationManager's LRUcache Size overriden to: {0} (via {1})", section_cache_size_override, CACHE_SIZE_OVERRIDING_KEY);
++				// Nothing on standard output: Acumatica's checking program answers there, and one line more makes its answer unreadable.
+ 			}
+ 			sectionCache = new LruCache<int, object> (section_cache_size);
+ 			string eviction_warning = "WebConfigurationManager's LRUcache evictions count reached its max size";
+diff --git a/mcs/class/System.Web/System.Web.Hosting/ApplicationHost.cs b/mcs/class/System.Web/System.Web.Hosting/ApplicationHost.cs
+index 539056db..04c6fbd1 100644
+--- a/mcs/class/System.Web/System.Web.Hosting/ApplicationHost.cs
++++ b/mcs/class/System.Web/System.Web.Hosting/ApplicationHost.cs
+@@ -219,7 +219,9 @@ public static object CreateApplicationHost (Type hostType, string virtualDir, st
+ 			// Create app domain
+ 			//
+ 			AppDomain appdomain;
+-			appdomain = AppDomain.CreateDomain (domain_id, evidence, setup);
++			// Name the application the way IIS does; programs take their site's identity from this
++			string iis_id = "/LM/W3SVC/1/ROOT" + (virtualDir == "/" ? String.Empty : virtualDir);
++			appdomain = AppDomain.CreateDomain (iis_id + "-1-" + DateTime.UtcNow.ToFileTimeUtc (), evidence, setup);
+ 
+ 			//
+ 			// Populate with the AppDomain data keys expected, Mono only uses a
+@@ -231,7 +233,7 @@ public static object CreateApplicationHost (Type hostType, string virtualDir, st
+ 				physicalDir += Path.DirectorySeparatorChar;
+ 			appdomain.SetData (".appPath", physicalDir);
+ 			appdomain.SetData (".appVPath", virtualDir);
+-			appdomain.SetData (".appId", domain_id);
++			appdomain.SetData (".appId", iis_id);
+ 			appdomain.SetData (".domainId", domain_id);
+ 			appdomain.SetData (".hostingVirtualPath", virtualDir);
+ 			appdomain.SetData (".hostingInstallDir", Path.GetDirectoryName (typeof (Object).Assembly.CodeBase));
+diff --git a/mcs/class/System.Web/System.Web.Hosting/ApplicationManager.cs b/mcs/class/System.Web/System.Web.Hosting/ApplicationManager.cs
+index 1f1cc901..fed47b77 100644
+--- a/mcs/class/System.Web/System.Web.Hosting/ApplicationManager.cs
++++ b/mcs/class/System.Web/System.Web.Hosting/ApplicationManager.cs
+@@ -178,17 +178,15 @@ public IRegisteredObject GetObject (string appId, Type type)
+ 
+ 		public ApplicationInfo [] GetRunningApplications ()
+ 		{
+-			ICollection<string> coll = id_to_host.Keys;
+-			string [] keys = new string [coll.Count];
+-			coll.CopyTo (keys, 0);
+-			ApplicationInfo [] result = new ApplicationInfo [coll.Count];
+-			int i = 0;
+-			foreach (string str in keys) {
+-				BareApplicationHost host = id_to_host [str];
+-				result [i++] = new ApplicationInfo (str, host.PhysicalPath, host.VirtualPath);
+-			}
++			var result = new List<ApplicationInfo> ();
++			foreach (KeyValuePair<string, BareApplicationHost> host in id_to_host)
++				result.Add (new ApplicationInfo (host.Key, host.Value.PhysicalPath, host.Value.VirtualPath));
++
++			// Asked from inside an application, the answer contains at least that one. Programs find out this way whether they run in a web server.
++			if (HostingEnvironment.IsHosted && !id_to_host.ContainsKey (HostingEnvironment.ApplicationID))
++				result.Add (new ApplicationInfo (HostingEnvironment.ApplicationID, HostingEnvironment.ApplicationPhysicalPath, HostingEnvironment.ApplicationVirtualPath));
+ 
+-			return result;
++			return result.ToArray ();
+ 		}
+ 
+ 		public override object InitializeLifetimeService ()
+diff --git a/mcs/class/System.Web/System.Web.Hosting/HostingEnvironment.cs b/mcs/class/System.Web/System.Web.Hosting/HostingEnvironment.cs
+index 2894a900..902559b7 100644
+--- a/mcs/class/System.Web/System.Web.Hosting/HostingEnvironment.cs
++++ b/mcs/class/System.Web/System.Web.Hosting/HostingEnvironment.cs
+@@ -37,6 +37,7 @@
+ using System.Security.Permissions;
+ using System.Threading;
+ using System.Threading.Tasks;
++using System.IO;
+ using System.Web.Configuration;
+ using System.Web.Caching;
+ using System.Web.Util;
+@@ -45,7 +46,7 @@ namespace System.Web.Hosting {
+ 
+ 	[AspNetHostingPermission (SecurityAction.Demand, Level = AspNetHostingPermissionLevel.Medium)]
+ 	[AspNetHostingPermission (SecurityAction.InheritanceDemand, Level = AspNetHostingPermissionLevel.High)]
+-	public sealed class HostingEnvironment : MarshalByRefObject
++	public sealed partial class HostingEnvironment : MarshalByRefObject
+ 	{
+ 		static bool is_hosted;
+ #pragma warning disable 0649
+@@ -56,6 +57,10 @@ public sealed class HostingEnvironment : MarshalByRefObject
+ 		static VirtualPathProvider vpath_provider = (HttpRuntime.AppDomainAppVirtualPath == null) ? null :
+ 								new DefaultVirtualPathProvider ();
+ 		static int busy_count;
++		// The registered objects, and those that exist once per type, under .NET's names: Acumatica takes both lists from _theHostingEnvironment
++		// (FrameworkPrivates.cs) while it publishes a customization project, to keep the site from restarting in the middle of it.
++		System.Collections.Hashtable _registeredObjects = new System.Collections.Hashtable ();
++		System.Collections.Hashtable _wellKnownObjects = new System.Collections.Hashtable ();
+ 		static BackgroundWorkScheduler _backgroundWorkScheduler = null; // created on demand
+ 		static readonly Task<object> _completedTask = Task.FromResult<object>(null);
+ 
+@@ -101,7 +106,7 @@ public HostingEnvironment ()
+ 		}
+ 
+ 		public static string SiteName {
+-			get { return site_name; }
++			get { return site_name ?? "Default Web Site"; }
+ 			internal set { site_name = value; }
+ 		}
+ 
+@@ -124,7 +129,7 @@ public static void DecrementBusyCount ()
+ 		[MonoTODO ("Not implemented")]
+ 		public static IDisposable Impersonate ()
+ 		{
+-			throw new NotImplementedException ();
++			return new MemoryStream (0);	// there is only one account to run under
+ 		}
+ 
+ 		[MonoTODO ("Not implemented")]
+@@ -158,12 +163,31 @@ public static string MapPath (string virtualPath)
+ 		{
+ 			if (virtualPath == null || virtualPath == "")
+ 				throw new ArgumentNullException ("virtualPath");
+-			
++
++			// "~/x" and "/app/x" only depend on where the site lives, so they work outside of a request too
++			string app = HttpRuntime.AppDomainAppVirtualPath, root = HttpRuntime.AppDomainAppPath, rel = null;
++			if (app != null && root != null) {
++				string path = virtualPath.Replace ('\\', '/');
++				if (path == "~" || path.StartsWith ("~/", StringComparison.Ordinal))
++					rel = path.Substring (1);
++				else if (path [0] == '/') {
++					string a = app.TrimEnd ('/');
++					if (path.StartsWith (a, StringComparison.OrdinalIgnoreCase) && (path.Length == a.Length || path [a.Length] == '/'))
++						rel = path.Substring (a.Length);
++				}
++			}
++			if (rel != null) {
++				rel = rel.TrimStart ('/');
++				if (rel.Length == 0)
++					return root;
++				string full = Path.Combine (root, rel);
++				return rel.IndexOf ("..", StringComparison.Ordinal) >= 0 ? Path.GetFullPath (full) : full;
++			}
++
+ 			HttpContext context = HttpContext.Current;
+ 			HttpRequest req = context == null ? null : context.Request;
+ 			if (req == null)
+ 				return null;
+-
+ 			return req.MapPath (virtualPath);
+ 		}
+ 
+@@ -172,6 +196,8 @@ public static void RegisterObject (IRegisteredObject obj)
+ 			if (obj == null)
+ 				throw new ArgumentNullException ("obj");
+ 
++			lock (_theHostingEnvironment._registeredObjects)
++				_theHostingEnvironment._registeredObjects [obj] = obj;
+ 			if (Host != null)
+ 				Host.RegisterObject (obj, false);
+ 		}
+@@ -214,6 +240,8 @@ public static void UnregisterObject (IRegisteredObject obj)
+ 			if (obj == null)
+ 				throw new ArgumentNullException ("obj");
+ 
++			lock (_theHostingEnvironment._registeredObjects)
++				_theHostingEnvironment._registeredObjects.Remove (obj);
+ 			if (Host != null)
+ 				Host.UnregisterObject (obj);
+ 		}
+@@ -256,7 +284,8 @@ public static void UnregisterObject (IRegisteredObject obj)
+ 			if (workItem == null) {
+ 				throw new ArgumentNullException("workItem");
+ 			}
+-			if (Host == null) {
++			// Host is only set by ApplicationManager; a site started through ApplicationHost has an application id instead
++			if (Host == null && HttpRuntime.AppDomainAppVirtualPath == null) {
+ 				throw new InvalidOperationException(); // can only be called within an ASP.NET AppDomain
+ 			}
+ 
+diff --git a/mcs/class/System.Web/System.Web.Security/FormsIdentity.cs b/mcs/class/System.Web/System.Web.Security/FormsIdentity.cs
+index f40793ef..01d28218 100644
+--- a/mcs/class/System.Web/System.Web.Security/FormsIdentity.cs
++++ b/mcs/class/System.Web/System.Web.Security/FormsIdentity.cs
+@@ -27,6 +27,8 @@
+ // WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+ //
+ 
++using System.Collections.Generic;
++using System.Security.Claims;
+ using System.Security.Permissions;
+ using System.Security.Principal;
+ 
+@@ -37,42 +39,48 @@ namespace System.Web.Security
+ 	// attributes
+ 	[Serializable]
+ 	public
+-	class FormsIdentity : IIdentity
++	class FormsIdentity : ClaimsIdentity
+ 	{
+ 		FormsAuthenticationTicket ticket;
+ 
+ 		public FormsIdentity (FormsAuthenticationTicket ticket)
+ 		{
++			if (ticket == null)
++				throw new ArgumentNullException ("ticket");
++
+ 			this.ticket = ticket;
++			if (ticket.Name != null)
++				AddClaim (new Claim (NameClaimType, ticket.Name, ClaimValueTypes.String, AuthenticationType, AuthenticationType, this));
+ 		}
+ 
+-		public string AuthenticationType
++		protected FormsIdentity (FormsIdentity identity) : base (identity)
+ 		{
+-			get {
+-				return "Forms";
+-			}
++			ticket = identity.ticket;
+ 		}
+ 
+-		public bool IsAuthenticated
+-		{
+-			get {
+-				return true;
+-			}
++		public override string AuthenticationType {
++			get { return "Forms"; }
+ 		}
+ 
+-		public string Name
+-		{
+-			get {
+-				return ticket.Name;
+-			}
++		public override bool IsAuthenticated {
++			get { return true; }
++		}
++
++		public override string Name {
++			get { return ticket.Name; }
+ 		}
+ 
+-		public FormsAuthenticationTicket Ticket
++		public override IEnumerable<Claim> Claims {
++			get { return base.Claims; }
++		}
++
++		public FormsAuthenticationTicket Ticket {
++			get { return ticket; }
++		}
++
++		public override ClaimsIdentity Clone ()
+ 		{
+-			get {
+-				return ticket;
+-			}
++			return new FormsIdentity (this);
+ 		}
+ 	}
+ }
+-
+diff --git a/mcs/class/System.Web/System.Web.Security/RolePrincipal.cs b/mcs/class/System.Web/System.Web.Security/RolePrincipal.cs
+index 4e8c3220..d57721b5 100644
+--- a/mcs/class/System.Web/System.Web.Security/RolePrincipal.cs
++++ b/mcs/class/System.Web/System.Web.Security/RolePrincipal.cs
+@@ -28,7 +28,10 @@
+ // WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+ //
+ 
++using System.Collections.Generic;
+ using System.Collections.Specialized;
++using System.Reflection;
++using System.Security.Claims;
+ using System.Security.Permissions;
+ using System.Security.Principal;
+ using System.Web.Configuration;
+@@ -41,7 +44,7 @@ namespace System.Web.Security {
+ 	[Serializable]
+ 	[AspNetHostingPermission (SecurityAction.LinkDemand, Level = AspNetHostingPermissionLevel.Minimal)]
+ 	public
+-	class RolePrincipal : IPrincipal {
++	class RolePrincipal : ClaimsPrincipal {
+ 
+ 		IIdentity _identity;
+ 		bool _listChanged;
+@@ -64,6 +67,24 @@ public RolePrincipal (IIdentity identity)
+ 			this._cookiePath = RoleManagerConfig.CookiePath;
+ 			this._issueDate = DateTime.Now;
+ 			this._expireDate = _issueDate.Add (RoleManagerConfig.CookieTimeout);
++			AttachClaims ();
++		}
++
++		static readonly PropertyInfo externalClaims = typeof (ClaimsIdentity).GetProperty ("ExternalClaims", BindingFlags.NonPublic | BindingFlags.Instance);
++
++		// The identity and its roles are claims as well. The roles are only looked up when somebody reads them.
++		void AttachClaims ()
++		{
++			ClaimsIdentity ci = _identity as ClaimsIdentity;
++			ci = ci != null ? ci.Clone () : new ClaimsIdentity (_identity);
++			((ICollection<IEnumerable<Claim>>) externalClaims.GetValue (ci, null)).Add (RoleClaims (ci));
++			AddIdentity (ci);
++		}
++
++		IEnumerable<Claim> RoleClaims (ClaimsIdentity ci)
++		{
++			foreach (string role in GetRoles ())
++				yield return new Claim (ci.RoleClaimType, role, ClaimValueTypes.String, ClaimsIdentity.DefaultIssuer, ClaimsIdentity.DefaultIssuer, ci);
+ 		}
+ 
+ 		public RolePrincipal (IIdentity identity, string encryptedTicket)
+@@ -105,7 +126,7 @@ public RolePrincipal (string providerName, IIdentity identity, string encryptedT
+ 			return _cachedArray;
+ 		}
+ 		
+-		public bool IsInRole (string role)
++		public override bool IsInRole (string role)
+ 		{
+ 			if (!_identity.IsAuthenticated)
+ 				return false;
+@@ -235,7 +256,7 @@ void InitializeRoles (string decryptedRoles)
+ 			get { return _expireDate; }
+ 		}
+ 		
+-		public IIdentity Identity {
++		public override IIdentity Identity {
+ 			get { return _identity; }
+ 		}
+ 		
+diff --git a/mcs/class/System.Web/System.Web.SessionState_2.0/ISessionStateModule.cs b/mcs/class/System.Web/System.Web.SessionState_2.0/ISessionStateModule.cs
+new file mode 100644
+index 00000000..13caf2b8
+--- /dev/null
++++ b/mcs/class/System.Web/System.Web.SessionState_2.0/ISessionStateModule.cs
+@@ -0,0 +1,13 @@
++//
++// System.Web.SessionState.ISessionStateModule (.NET 4.6.2)
++//
++using System.Threading.Tasks;
++
++namespace System.Web.SessionState
++{
++	public interface ISessionStateModule : IHttpModule
++	{
++		void ReleaseSessionState (HttpContext context);
++		Task ReleaseSessionStateAsync (HttpContext context);
++	}
++}
+diff --git a/mcs/class/System.Web/System.Web.SessionState_2.0/InProcSessionStateStore.cs b/mcs/class/System.Web/System.Web.SessionState_2.0/InProcSessionStateStore.cs
+new file mode 100644
+index 00000000..c0567a79
+--- /dev/null
++++ b/mcs/class/System.Web/System.Web.SessionState_2.0/InProcSessionStateStore.cs
+@@ -0,0 +1,7 @@
++namespace System.Web.SessionState
++{
++	// The .NET Framework's name for the session store in memory; programs that wrap it ask for it by this name
++	internal sealed class InProcSessionStateStore : SessionInProcHandler
++	{
++	}
++}
+diff --git a/mcs/class/System.Web/System.Web.SessionState_2.0/SessionIDManager.cs b/mcs/class/System.Web/System.Web.SessionState_2.0/SessionIDManager.cs
+index ec186efe..38914b63 100644
+--- a/mcs/class/System.Web/System.Web.SessionState_2.0/SessionIDManager.cs
++++ b/mcs/class/System.Web/System.Web.SessionState_2.0/SessionIDManager.cs
+@@ -75,12 +75,8 @@ public string GetSessionID (HttpContext context)
+ 					ret = Decode (cookie.Value);
+ 			}
+ 			
+-			if (ret != null && ret.Length > SessionIDMaxLength)
+-				throw new HttpException ("The length of the session-identifier value retrieved from the HTTP request exceeds the SessionIDMaxLength value.");
+-			if (!Validate (ret))
+-				throw new HttpException ("Invalid session ID");
+-			
+-			return ret;
++			// Something that can't be a session's number is no number, not an error: a site may have emptied the cookie at sign-out
++			return ret != null && ret.Length <= SessionIDMaxLength && Validate (ret) ? ret : null;
+ 		}
+ 
+ 		public void Initialize ()
+@@ -114,7 +110,8 @@ public void SaveSessionID (HttpContext context, string id, out bool redirected,
+ 			HttpRequest request = context.Request;
+ 			if (!SessionStateModule.IsCookieLess (context, config)) {
+ 				HttpCookie cookie = new HttpCookie (config.CookieName, id);
+-				cookie.Path = request.ApplicationPath;
++				cookie.Path = "/";		// both as in the .NET Framework; sites that delete the cookie rely on the path
++				cookie.HttpOnly = true;
+ 				context.Response.AppendCookie (cookie);
+ 				cookieAdded = true;
+ 				redirected = false;
+@@ -130,6 +127,11 @@ public void SaveSessionID (HttpContext context, string id, out bool redirected,
+ 
+ 		public virtual bool Validate (string id)
+ 		{
++			if (id == null || id.Length != SessionId.IdLength)
++				return false;
++			foreach (char c in id)
++				if (!(c >= '0' && c <= '9' || c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z'))
++					return false;
+ 			return true;
+ 		}
+ 	}
+diff --git a/mcs/class/System.Web/System.Web.SessionState_2.0/SessionInProcHandler.cs b/mcs/class/System.Web/System.Web.SessionState_2.0/SessionInProcHandler.cs
+index 8e1d7c1d..93bf4b20 100644
+--- a/mcs/class/System.Web/System.Web.SessionState_2.0/SessionInProcHandler.cs
++++ b/mcs/class/System.Web/System.Web.SessionState_2.0/SessionInProcHandler.cs
+@@ -29,431 +29,240 @@
+ // WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+ //
+ using System;
+-using System.IO;
+-using System.Collections;
+ using System.Collections.Specialized;
+-using System.Configuration.Provider;
+ using System.Web.Caching;
+-using System.Web.Configuration;
+ using System.Threading;
+ 
+ namespace System.Web.SessionState
+ {
++	// One visitor's session. Its fields change only inside lock (item).
+ 	internal sealed class InProcSessionItem
+ 	{
+-		public bool locked;
+-		public bool cookieless;
+-		public ISessionStateItemCollection items;
++		public bool locked;		// a request is working with the session and may change it
+ 		public DateTime lockedTime;
+-		public DateTime expiresAt;
+-		public ReaderWriterLockSlim rwlock;
+-		public Int32 lockId;
+-		public int timeout;
+-		public bool resettingTimeout;
++		public int lockId;
++		public int timeout;		// minutes
++		public ISessionStateItemCollection items;
+ 		public HttpStaticObjectsCollection staticItems;
+-		
+-		internal InProcSessionItem ()
+-		{
+-			this.locked = false;
+-			this.cookieless = false;
+-			this.items = null;
+-			this.staticItems = null;
+-			this.lockedTime = DateTime.MinValue;
+-			this.expiresAt = DateTime.MinValue;
+-			this.rwlock = new ReaderWriterLockSlim ();
+-			this.lockId = Int32.MinValue;
+-			this.timeout = 0;
+-			this.resettingTimeout = false;
+-		}
+-
+-		public void Dispose ()
+-		{
+-			if (rwlock != null) {
+-				rwlock.Dispose ();
+-				rwlock = null;
+-			}
+-			staticItems = null;
+-			if (items != null)
+-				items.Clear ();
+-			items = null;
+-		}
+-		
+-		~InProcSessionItem ()
+-		{
+-			Dispose ();
+-		}
+ 	}
+-	
++
++	// Sessions in memory. A session stays in the cache from its beginning to its end. (It used to be taken out and put back whenever a
++	// request ended. Another request of the same visitor that came in between found nothing and started a new, empty session.)
+ 	internal class SessionInProcHandler : SessionStateStoreProviderBase
+ 	{
+ 		const string CachePrefix = "@@@InProc@";
+-		const int CachePrefixLength = 10;
+-		
+-		const Int32 lockAcquireTimeout = 30000;
+-		
++
+ 		CacheItemRemovedCallback removedCB;
+-		//NameValueCollection privateConfig;
+ 		SessionStateItemExpireCallback expireCallback;
+ 		HttpStaticObjectsCollection staticObjects;
+-		
+-		public override SessionStateStoreData CreateNewStoreData (HttpContext context, int timeout)
++
++		// Requests that wait for a session sleep here. Whenever a session becomes free, they look again.
++		static readonly object gate = new object ();
++		static int timesFreed;
++
++		internal static int TimesFreed {
++			get { return Volatile.Read (ref timesFreed); }
++		}
++
++		internal static void WaitUntilFreed (int seen, int milliseconds)
+ 		{
+-			return new SessionStateStoreData (new SessionStateItemCollection (),
+-							  staticObjects, timeout);
++			lock (gate) {
++				if (seen == timesFreed)
++					Monitor.Wait (gate, milliseconds);
++			}
+ 		}
+ 
+-		void InsertSessionItem (InProcSessionItem item, int timeout, string id)
++		static void Freed ()
+ 		{
+-			if (item == null || String.IsNullOrEmpty (id))
+-				return;
++			lock (gate) {
++				timesFreed++;
++				Monitor.PulseAll (gate);
++			}
++		}
++
++		public override void Initialize (string name, NameValueCollection config)
++		{
++			if (String.IsNullOrEmpty (name))
++				name = "Session InProc handler";
++			removedCB = new CacheItemRemovedCallback (OnSessionRemoved);
++			base.Initialize (name, config);
++		}
+ 
+-			HttpRuntime.InternalCache.Insert (id,
+-							  item,
+-							  null,
+-							  Cache.NoAbsoluteExpiration,
+-							  TimeSpan.FromMinutes (timeout),
+-							  CacheItemPriority.AboveNormal,
+-							  removedCB);
++		public override void Dispose ()
++		{
+ 		}
+ 
+-		void UpdateSessionItemTimeout (int timeout, string id)
++		public override void InitializeRequest (HttpContext context)
+ 		{
+-			if (String.IsNullOrEmpty (id))
+-				return;
++			staticObjects = HttpApplicationFactory.ApplicationState.SessionObjects.Clone ();
++		}
+ 
+-			HttpRuntime.InternalCache.SetItemTimeout (id, Cache.NoAbsoluteExpiration, TimeSpan.FromMinutes (timeout), true);
++		public override void EndRequest (HttpContext context)
++		{
++			staticObjects = null;	// the session may have kept them
++		}
++
++		public override SessionStateStoreData CreateNewStoreData (HttpContext context, int timeout)
++		{
++			return new SessionStateStoreData (new SessionStateItemCollection (), staticObjects, timeout);
+ 		}
+-		
++
+ 		public override void CreateUninitializedItem (HttpContext context, string id, int timeout)
+ 		{
+-			EnsureGoodId (id, true);
+-			InProcSessionItem item = new InProcSessionItem ();
+-			item.expiresAt = DateTime.UtcNow.AddMinutes (timeout);
+-			item.timeout = timeout;
+-			InsertSessionItem (item, timeout, CachePrefix + id);
++			CheckId (id, true);
++			Insert (id, new InProcSessionItem { timeout = timeout });
+ 		}
+-		
+-		public override void Dispose ()
++
++		static InProcSessionItem Find (string id)
+ 		{
++			return HttpRuntime.InternalCache [CachePrefix + id] as InProcSessionItem;
+ 		}
+-		
+-		public override void EndRequest (HttpContext context)
++
++		void Insert (string id, InProcSessionItem item)
+ 		{
+-			if (staticObjects != null) {
+-				staticObjects.GetObjects ().Clear ();
+-				staticObjects = null;
+-			}
++			HttpRuntime.InternalCache.Insert (CachePrefix + id, item, null, Cache.NoAbsoluteExpiration, TimeSpan.FromMinutes (item.timeout),
++							  CacheItemPriority.AboveNormal, removedCB);
+ 		}
+ 
+-		SessionStateStoreData GetItemInternal (HttpContext context,
+-						       string id,
+-						       out bool locked,
+-						       out TimeSpan lockAge,
+-						       out object lockId,
+-						       out SessionStateActions actions,
+-						       bool exclusive)
++		SessionStateStoreData GetItem (string id, bool exclusive, out bool locked, out TimeSpan lockAge, out object lockId, out SessionStateActions actions)
+ 		{
++			CheckId (id, false);
+ 			locked = false;
+-			lockAge = TimeSpan.MinValue;
+-			lockId = Int32.MinValue;
++			lockAge = TimeSpan.Zero;
++			lockId = null;
+ 			actions = SessionStateActions.None;
+ 
+-			if (id == null)
+-				return null;
+-			
+-			Cache cache = HttpRuntime.InternalCache;
+-			string CacheId = CachePrefix + id;
+-			InProcSessionItem item = cache [CacheId] as InProcSessionItem;
+-			
++			InProcSessionItem item = id != null ? Find (id) : null;
+ 			if (item == null)
+ 				return null;
+ 
+-			bool readLocked = false, writeLocked = false;
+-			try {
+-				if (item.rwlock.TryEnterUpgradeableReadLock (lockAcquireTimeout))
+-					readLocked = true;
+-				else
+-					throw new ApplicationException ("Failed to acquire lock");
+-				
++			lock (item) {
+ 				if (item.locked) {
+ 					locked = true;
+-					lockAge = DateTime.UtcNow.Subtract (item.lockedTime);
++					lockAge = DateTime.UtcNow - item.lockedTime;
+ 					lockId = item.lockId;
+ 					return null;
+ 				}
+-				
+ 				if (exclusive) {
+-					if (item.rwlock.TryEnterWriteLock (lockAcquireTimeout))
+-						writeLocked = true;
+-					else
+-						throw new ApplicationException ("Failed to acquire lock");
+ 					item.locked = true;
+ 					item.lockedTime = DateTime.UtcNow;
+ 					item.lockId++;
+-					lockId = item.lockId;
+ 				}
++				lockId = item.lockId;
+ 				if (item.items == null) {
+ 					actions = SessionStateActions.InitializeItem;
+ 					item.items = new SessionStateItemCollection ();
+ 				}
+ 				if (item.staticItems == null)
+ 					item.staticItems = staticObjects;
+-				
+-				return new SessionStateStoreData (item.items,
+-								  item.staticItems,
+-								  item.timeout);
+-			} catch {
+-				// we want such errors to be passed to the application.
+-				throw;
+-			} finally {
+-				if (writeLocked)
+-					item.rwlock.ExitWriteLock ();
+-				if (readLocked)
+-					item.rwlock.ExitUpgradeableReadLock ();
++				return new SessionStateStoreData (item.items, item.staticItems, item.timeout);
+ 			}
+ 		}
+-		
+-		public override SessionStateStoreData GetItem (HttpContext context,
+-							       string id,
+-							       out bool locked,
+-							       out TimeSpan lockAge,
+-							       out object lockId,
+-							       out SessionStateActions actions)
+-		{
+-			EnsureGoodId (id, false);
+-			return GetItemInternal (context, id, out locked, out lockAge, out lockId, out actions, false);
+-		}
+-		
+-		public override SessionStateStoreData GetItemExclusive (HttpContext context,
+-									string id,
+-									out bool locked,
+-									out TimeSpan lockAge,
+-									out object lockId,
+-									out SessionStateActions actions)
++
++		public override SessionStateStoreData GetItem (HttpContext context, string id, out bool locked, out TimeSpan lockAge, out object lockId, out SessionStateActions actions)
+ 		{
+-			EnsureGoodId (id, false);
+-			return GetItemInternal (context, id, out locked, out lockAge, out lockId, out actions, true);
++			return GetItem (id, false, out locked, out lockAge, out lockId, out actions);
+ 		}
+ 
+-		public override void Initialize (string name, NameValueCollection config)
++		public override SessionStateStoreData GetItemExclusive (HttpContext context, string id, out bool locked, out TimeSpan lockAge, out object lockId, out SessionStateActions actions)
+ 		{
+-			if (String.IsNullOrEmpty (name))
+-				name = "Session InProc handler";
+-			removedCB = new CacheItemRemovedCallback (OnSessionRemoved);
+-			//privateConfig = config;
+-			base.Initialize (name, config);
++			return GetItem (id, true, out locked, out lockAge, out lockId, out actions);
+ 		}
+-		
+-		public override void InitializeRequest (HttpContext context)
++
++		// Is the lock still the caller's? Another request may have taken it away from one that took too long.
++		static bool Owns (InProcSessionItem item, object lockId)
+ 		{
+-			staticObjects = HttpApplicationFactory.ApplicationState.SessionObjects.Clone ();
++			return item.locked && lockId is int && item.lockId == (int) lockId;
+ 		}
+-		
+-		public override void ReleaseItemExclusive (HttpContext context,
+-							   string id,
+-							   object lockId)
++
++		public override void ReleaseItemExclusive (HttpContext context, string id, object lockId)
+ 		{
+-			EnsureGoodId (id, true);
+-			string CacheId = CachePrefix + id;
+-			InProcSessionItem item = HttpRuntime.InternalCache [CacheId] as InProcSessionItem;
+-			
+-			if (item == null || lockId == null || lockId.GetType() != typeof(Int32) || item.lockId != (Int32)lockId)
++			CheckId (id, true);
++			InProcSessionItem item = Find (id);
++			if (item == null)
+ 				return;
+ 
+-			bool locked = false;
+-			ReaderWriterLockSlim itemLock = null;
+-			
+-			try {
+-				itemLock = item.rwlock;
+-				if (itemLock != null && itemLock.TryEnterWriteLock (lockAcquireTimeout))
+-					locked = true;
+-				else
+-					throw new ApplicationException ("Failed to acquire lock");
++			lock (item) {
++				if (!Owns (item, lockId))
++					return;
+ 				item.locked = false;
+-			} catch {
+-				throw;
+-			} finally {
+-				if (locked && itemLock != null)
+-					itemLock.ExitWriteLock ();
+ 			}
++			Freed ();
+ 		}
+-		
+-		public override void RemoveItem (HttpContext context,
+-						 string id,
+-						 object lockId,
+-						 SessionStateStoreData item)
++
++		public override void SetAndReleaseItemExclusive (HttpContext context, string id, SessionStateStoreData data, object lockId, bool newItem)
+ 		{
+-			EnsureGoodId (id, true);
+-			string CacheId = CachePrefix + id;
+-			Cache cache = HttpRuntime.InternalCache;
+-			InProcSessionItem inProcItem = cache [CacheId] as InProcSessionItem;
++			CheckId (id, true);
++			ISessionStateItemCollection items = data != null ? data.Items : null;
++			HttpStaticObjectsCollection staticItems = data != null ? data.StaticObjects : null;
++			int timeout = data != null ? data.Timeout : 20;
+ 
+-			if (inProcItem == null || lockId == null || lockId.GetType() != typeof(Int32) || inProcItem.lockId != (Int32)lockId)
++			if (newItem) {
++				Insert (id, new InProcSessionItem { items = items, staticItems = staticItems, timeout = timeout });
+ 				return;
++			}
+ 
+-			bool locked = false;
+-			ReaderWriterLockSlim itemLock = null;
+-			
+-			try {
+-				itemLock = inProcItem.rwlock;
+-				if (itemLock != null && itemLock.TryEnterWriteLock (lockAcquireTimeout))
+-					locked = true;
+-				else
+-					throw new ApplicationException ("Failed to acquire lock after");
+-				cache.Remove (CacheId);
+-			} catch {
+-				throw;
+-			} finally {
+-				if (locked)
+-					itemLock.ExitWriteLock ();
++			InProcSessionItem item = Find (id);
++			if (item == null)
++				return;		// the session ended while the request was busy
++
++			bool otherTimeout;
++			lock (item) {
++				if (!Owns (item, lockId))
++					return;
++				item.items = items;
++				item.staticItems = staticItems;
++				otherTimeout = item.timeout != timeout;
++				item.timeout = timeout;
++				item.locked = false;
+ 			}
++			if (otherTimeout)
++				HttpRuntime.InternalCache.SetItemTimeout (CachePrefix + id, Cache.NoAbsoluteExpiration, TimeSpan.FromMinutes (timeout), true);
++			Freed ();
+ 		}
+-		
+-		public override void ResetItemTimeout (HttpContext context, string id)
++
++		public override void RemoveItem (HttpContext context, string id, object lockId, SessionStateStoreData data)
+ 		{
+-			EnsureGoodId (id, true);
+-			string CacheId = CachePrefix + id;
+-			Cache cache = HttpRuntime.InternalCache;
+-			InProcSessionItem item = cache [CacheId] as InProcSessionItem;
+-			
++			CheckId (id, true);
++			InProcSessionItem item = Find (id);
+ 			if (item == null)
+ 				return;
+ 
+-			bool locked = false;
+-			ReaderWriterLockSlim itemLock = null;
+-
+-			try {
+-				itemLock = item.rwlock;
+-				if (itemLock != null && itemLock.TryEnterWriteLock (lockAcquireTimeout))
+-					locked = true;
+-				else
+-					throw new ApplicationException ("Failed to acquire lock after");
+-				item.resettingTimeout = true;
+-				UpdateSessionItemTimeout (item.timeout, CacheId);
+-			} catch {
+-				throw;
+-			} finally {
+-				if (locked && itemLock != null)
+-					itemLock.ExitWriteLock ();
++			lock (item) {
++				if (!Owns (item, lockId))
++					return;
++				item.lockId++;		// nobody owns it from here on
+ 			}
++			HttpRuntime.InternalCache.Remove (CachePrefix + id);
++			Freed ();
+ 		}
+ 
+-		/* In certain situations the 'item' parameter passed to SetAndReleaseItemExclusive
+-		   may be null. The issue was reported in bug #333898, but the reporter cannot
+-		   provide a test case that triggers the issue. Added work around the problem
+-		   in the way that should have the least impact on the rest of the code. If 'item'
+-		   is null, then the new session item is created without the items and staticItems
+-		   collections - they will be initialized to defaults when retrieving the session
+-		   item. This is not a correct fix, but since there is no test case this is the best
+-		   what can be done right now.
+-		*/
+-		public override void SetAndReleaseItemExclusive (HttpContext context,
+-								 string id,
+-								 SessionStateStoreData item,
+-								 object lockId,
+-								 bool newItem)
++		public override void ResetItemTimeout (HttpContext context, string id)
+ 		{
+-			EnsureGoodId (id, true);
+-			string CacheId = CachePrefix + id;
+-			Cache cache = HttpRuntime.InternalCache;
+-			InProcSessionItem inProcItem = cache [CacheId] as InProcSessionItem;
+-			ISessionStateItemCollection itemItems = null;
+-			int itemTimeout = 20;
+-			HttpStaticObjectsCollection itemStaticItems = null;
+-
+-			if (item != null) {
+-				itemItems = item.Items;
+-				itemTimeout = item.Timeout;
+-				itemStaticItems = item.StaticObjects;
+-			}
+-			
+-			if (newItem || inProcItem == null) {
+-				inProcItem = new InProcSessionItem ();
+-				inProcItem.timeout = itemTimeout;
+-				inProcItem.expiresAt = DateTime.UtcNow.AddMinutes (itemTimeout);
+-				if (lockId.GetType() == typeof(Int32))
+-					inProcItem.lockId = (Int32)lockId;
+-			} else {
+-				if (lockId == null || lockId.GetType() != typeof(Int32) || inProcItem.lockId != (Int32)lockId)
+-					return;
+-				inProcItem.resettingTimeout = true;
+-				cache.Remove (CacheId);
+-			}
+-
+-			bool locked = false;
+-			ReaderWriterLockSlim itemLock = null;
+-			try {
+-				itemLock = inProcItem.rwlock;
+-				if (itemLock != null && itemLock.TryEnterWriteLock (lockAcquireTimeout))
+-					locked = true;
+-				else if (itemLock != null)
+-					throw new ApplicationException ("Failed to acquire lock");
+-				if (inProcItem.resettingTimeout)
+-				 	UpdateSessionItemTimeout (itemTimeout, CacheId);
+-				else {
+-					inProcItem.locked = false;
+-					inProcItem.items = itemItems;
+-					inProcItem.staticItems = itemStaticItems;
+-					InsertSessionItem (inProcItem, itemTimeout, CacheId);
+-				}
+-			} catch {
+-				throw;
+-			} finally {
+-				if (locked && itemLock != null)
+-					itemLock.ExitWriteLock ();
+-			}
++			CheckId (id, true);
++			Find (id);	// asking for it starts its time again
+ 		}
+-		
++
+ 		public override bool SetItemExpireCallback (SessionStateItemExpireCallback expireCallback)
+ 		{
+ 			this.expireCallback = expireCallback;
+ 			return true;
+ 		}
+ 
+-		void EnsureGoodId (string id, bool throwOnNull)
++		static void CheckId (string id, bool needed)
+ 		{
+-			if (id == null)
+-				if (throwOnNull)
+-					throw new HttpException ("Session ID is invalid");
+-				else
+-					return;
+-			
+-			if (id.Length > SessionIDManager.SessionIDMaxLength)
++			if (id == null && needed)
++				throw new HttpException ("Session ID is invalid");
++			if (id != null && id.Length > SessionIDManager.SessionIDMaxLength)
+ 				throw new HttpException ("Session ID too long");
+ 		}
+ 
+ 		void OnSessionRemoved (string key, object value, CacheItemRemovedReason reason)
+-                {
+-			if (expireCallback != null) {
+-				if (key.StartsWith (CachePrefix, StringComparison.OrdinalIgnoreCase))
+-					key = key.Substring (CachePrefixLength);
+-				
+-				if (value is SessionStateStoreData)
+-					expireCallback (key, (SessionStateStoreData)value);
+-				else if (value is InProcSessionItem) {
+-					InProcSessionItem item = (InProcSessionItem)value;
+-					if (item.resettingTimeout) {
+-						item.resettingTimeout = false;
+-						return;
+-					}
+-					
+-					expireCallback (key,
+-							new SessionStateStoreData (
+-								item.items,
+-								item.staticItems,
+-								item.timeout));
+-					item.Dispose ();
+-				} else
+-					expireCallback (key, null);
+-			} else if (value is InProcSessionItem) {
+-				InProcSessionItem item = (InProcSessionItem)value;
+-				if (item.resettingTimeout) {
+-					item.resettingTimeout = false;
+-					return;
+-				}
+-				
+-				item.Dispose ();
+-			}
+-                }
++		{
++			InProcSessionItem item = value as InProcSessionItem;
++			SessionStateItemExpireCallback callback = expireCallback;
++			if (item != null && callback != null)
++				callback (key.Substring (CachePrefix.Length), new SessionStateStoreData (item.items ?? new SessionStateItemCollection (), item.staticItems, item.timeout));
++		}
+ 	}
+ }
+diff --git a/mcs/class/System.Web/System.Web.SessionState_2.0/SessionStateModule.cs b/mcs/class/System.Web/System.Web.SessionState_2.0/SessionStateModule.cs
+index 8d9dac0c..c1bde85d 100644
+--- a/mcs/class/System.Web/System.Web.SessionState_2.0/SessionStateModule.cs
++++ b/mcs/class/System.Web/System.Web.SessionState_2.0/SessionStateModule.cs
+@@ -44,7 +44,7 @@ namespace System.Web.SessionState
+ {	
+ 	// CAS - no InheritanceDemand here as the class is sealed
+ 	[AspNetHostingPermission (SecurityAction.LinkDemand, Level = AspNetHostingPermissionLevel.Minimal)]
+-	public sealed class SessionStateModule : IHttpModule
++	public sealed class SessionStateModule : ISessionStateModule
+ 	{
+ 		internal const string HeaderName = "AspFilterSessionId";
+ 		internal const string CookielessFlagName = "_SessionIDManager_IsCookieLess";
+@@ -159,6 +159,19 @@ public void Init (HttpApplication app)
+ 			app.EndRequest += new EventHandler (OnEndRequest);
+ 		}
+ 
++		// Lets others use the session while this request is still busy, for example with sending a long answer
++		public void ReleaseSessionState (HttpContext context)
++		{
++			if (container != null && app != null && app.Context == context)
++				OnReleaseRequestState (app, EventArgs.Empty);
++		}
++
++		public System.Threading.Tasks.Task ReleaseSessionStateAsync (HttpContext context)
++		{
++			ReleaseSessionState (context);
++			return System.Threading.Tasks.Task.FromResult<object> (null);
++		}
++
+ 		internal static bool IsCookieLess (HttpContext context, SessionStateSection config) {
+ 			if (config.Cookieless == HttpCookieMode.UseCookies)
+ 				return false;
+@@ -192,11 +205,11 @@ void OnBeginRequest (object o, EventArgs args)
+ 			HttpApplication application = (HttpApplication) o;
+ 			HttpContext context = application.Context;
+ 
+-			if (!(context.Handler is IRequiresSessionState)) {
++			if (!context.RequiresSessionState) {
+ 				Trace.WriteLine ("Handler (" + context.Handler + ") does not require session state");
+ 				return;
+ 			}
+-			bool isReadOnly = (context.Handler is IReadOnlySessionState);
++			bool isReadOnly = context.ReadOnlySessionState;
+ 
+ 			bool supportSessionIDReissue;
+ 			if (idManager.InitializeRequest (context, false, out supportSessionIDReissue))
+@@ -205,16 +218,23 @@ void OnBeginRequest (object o, EventArgs args)
+ 
+ 			handler.InitializeRequest (context);
+ 
++			int timesFreed = SessionInProcHandler.TimesFreed;
+ 			storeData = GetStoreData (context, sessionId, isReadOnly);
++			if (storeData == null && storeLocked)
++				WaitForStoreUnlock (context, sessionId, isReadOnly, timesFreed);
+ 
+ 			storeIsNew = false;
+-			if (storeData == null && !storeLocked) {
++			if (storeData == null) {
+ 				storeIsNew = true;
+-				sessionId = idManager.CreateSessionID (context);
+-				Trace.WriteLine ("New session ID allocated: " + sessionId);
+-				bool redirected;
++				bool redirected = false;
+ 				bool cookieAdded;
+-				idManager.SaveSessionID (context, sessionId, out redirected, out cookieAdded);
++				// As in the .NET Framework: a visitor whose cookie has the number of a session that has ended gets a new session
++				// under the same number, so that several requests at once agree on it.
++				if (String.IsNullOrEmpty (sessionId) || IsCookieLess (context, config)) {
++					sessionId = idManager.CreateSessionID (context);
++					Trace.WriteLine ("New session ID allocated: " + sessionId);
++					idManager.SaveSessionID (context, sessionId, out redirected, out cookieAdded);
++				}
+ 				if (redirected) {
+ 					if (supportSessionIDReissue)
+ 						handler.CreateUninitializedItem (context, sessionId, (int)config.Timeout.TotalMinutes);
+@@ -224,9 +244,6 @@ void OnBeginRequest (object o, EventArgs args)
+ 				else
+ 					storeData = handler.CreateNewStoreData (context, (int)config.Timeout.TotalMinutes);
+ 			}
+-			else if (storeData == null && storeLocked) {
+-				WaitForStoreUnlock (context, sessionId, isReadOnly);
+-			}
+ 			else if (storeData != null &&
+ 				 !storeLocked &&
+ 				 storeSessionAction == SessionStateActions.InitializeItem &&
+@@ -244,9 +261,6 @@ void OnBeginRequest (object o, EventArgs args)
+ 					storeData.Timeout = hss.Timeout;
+ 			}
+ 
+-			// Whenever a container is abandoned, we temporarily disable the expire call back.
+-			// So in this case we are quite sure we have a brand new container, so we make sure it works again.
+-			supportsExpiration = handler.SetItemExpireCallback (OnSessionExpired);
+ 		}
+ 
+ 		void OnReleaseRequestState (object o, EventArgs args) {
+@@ -255,34 +269,28 @@ void OnBeginRequest (object o, EventArgs args)
+ 
+ 			HttpApplication application = (HttpApplication) o;
+ 			HttpContext context = application.Context;
+-			if (!(context.Handler is IRequiresSessionState))
+-				return;
++			if (container == null)
++				return;	// this request had no session, or has given it back already
+ 
+ 			Trace.WriteLine ("\tsessionId == " + container.SessionID);
+ 			Trace.WriteLine ("\trequest path == " + context.Request.FilePath);
+ 			Trace.WriteLine ("\tHandler (" + context.Handler + ") requires session state");
+ 			try {
+-				if (!container.IsAbandoned) {
+-					Trace.WriteLine ("\tnot abandoned");
+-					if (!container.IsReadOnly) {
+-						Trace.WriteLine ("\tnot read only, storing and releasing");
++				if (container.IsAbandoned) {
++					if (!storeIsNew)
++						handler.RemoveItem (context, container.SessionID, storeLockId, storeData);	// the store reports the end, see OnSessionExpired
++					else if (supportsExpiration)
++						SessionStateUtility.RaiseSessionEnd (container, this, args);			// it was never stored
++				}
++				else {
++					// A request that only reads the session holds no lock and has nothing to store, unless it began the session
++					if (!container.IsReadOnly || (storeIsNew && events [startEvent] != null && !IsCookieLess (context, config))) {
++						if (storeData.Timeout != container.Timeout)
++							storeData.Timeout = container.Timeout;
+ 						handler.SetAndReleaseItemExclusive (context, container.SessionID, storeData, storeLockId, storeIsNew);
+ 					}
+-					else {
+-						Trace.WriteLine ("\tread only, releasing");
+-						handler.ReleaseItemExclusive (context, container.SessionID, storeLockId);
+-					}
+ 					handler.ResetItemTimeout (context, container.SessionID);
+ 				}
+-				else {
+-					handler.RemoveItem (context, container.SessionID, storeLockId, storeData);
+-					handler.ReleaseItemExclusive (context, container.SessionID, storeLockId);
+-					if (supportsExpiration)
+-						// Make sure the expiration handler is not called after we will have raised
+-						// the session end event.
+-						handler.SetItemExpireCallback (null);
+-					SessionStateUtility.RaiseSessionEnd (container, this, args);
+-				}
+ 				SessionStateUtility.RemoveHttpSessionStateFromContext (context);
+ 			}
+ 			finally {
+@@ -327,19 +335,20 @@ void OnBeginRequest (object o, EventArgs args)
+ 			return item;
+ 		}
+ 
+-		void WaitForStoreUnlock (HttpContext context, string sessionId, bool isReadOnly) {
+-			DateTime dt = DateTime.Now;
+-			while ((DateTime.Now - dt) < executionTimeout) {
+-				Thread.Sleep(500);
+-				storeData = GetStoreData (context, sessionId, isReadOnly);
+-				if (storeData == null && storeLocked && (storeLockAge > executionTimeout)) {
++		// Another request of the same visitor has the session. Wait until it is free or gone; a lock that is older than
++		// a request may live belongs to a request that never finished, so it is taken away.
++		void WaitForStoreUnlock (HttpContext context, string sessionId, bool isReadOnly, int timesFreed)
++		{
++			int pause = 10;	// milliseconds, for stores that don't tell us
++			while (storeData == null && storeLocked) {
++				if (storeLockAge > executionTimeout)
+ 					handler.ReleaseItemExclusive (context, sessionId, storeLockId);
+-					return;
+-				}
+-				else if (storeData != null && !storeLocked) {
+-					//we have the session
+-					return;
++				else {
++					SessionInProcHandler.WaitUntilFreed (timesFreed, pause);
++					pause = Math.Min (2 * pause, 500);
+ 				}
++				timesFreed = SessionInProcHandler.TimesFreed;
++				storeData = GetStoreData (context, sessionId, isReadOnly);
+ 			}
+ 		}
+ 
+diff --git a/mcs/class/System.Web/System.Web.SessionState_2.0/SessionStateUtility.cs b/mcs/class/System.Web/System.Web.SessionState_2.0/SessionStateUtility.cs
+index 87b78baa..1a803edb 100644
+--- a/mcs/class/System.Web/System.Web.SessionState_2.0/SessionStateUtility.cs
++++ b/mcs/class/System.Web/System.Web.SessionState_2.0/SessionStateUtility.cs
+@@ -65,6 +65,16 @@ public static void RaiseSessionEnd (IHttpSessionState session, Object eventSourc
+ 			HttpApplicationFactory.InvokeSessionEnd (state, eventSource, eventArgs);
+ 		}
+ 
++		public static bool IsSessionStateRequired (HttpContext context)
++		{
++			return context.RequiresSessionState;
++		}
++
++		public static bool IsSessionStateReadOnly (HttpContext context)
++		{
++			return context.ReadOnlySessionState;
++		}
++
+ 		public static void RemoveHttpSessionStateFromContext (HttpContext context)
+ 		{
+ 			if (context == null)
+diff --git a/mcs/class/System.Web/System.Web.UI.HtmlControls/HtmlForm.cs b/mcs/class/System.Web/System.Web.UI.HtmlControls/HtmlForm.cs
+index 2be1cdfe..33c98f1f 100644
+--- a/mcs/class/System.Web/System.Web.UI.HtmlControls/HtmlForm.cs
++++ b/mcs/class/System.Web/System.Web.UI.HtmlControls/HtmlForm.cs
+@@ -179,6 +179,8 @@ public HtmlForm () : base ("form")
+ 				Control container = NamingContainer;
+ 				if (container == Page)
+ 					return ID;
++				if (EffectiveClientIDMode != ClientIDMode.AutoID)
++					return ID ?? "aspnetForm";
+ 				return "aspnetForm";
+ 			}
+ 		}
+diff --git a/mcs/class/System.Web/System.Web.UI.WebControls/DataBoundControl.cs b/mcs/class/System.Web/System.Web.UI.WebControls/DataBoundControl.cs
+index 83fa80ea..397f5218 100644
+--- a/mcs/class/System.Web/System.Web.UI.WebControls/DataBoundControl.cs
++++ b/mcs/class/System.Web/System.Web.UI.WebControls/DataBoundControl.cs
+@@ -49,6 +49,7 @@ public abstract class DataBoundControl : BaseDataBoundControl
+ 	{
+ 		DataSourceSelectArguments selectArguments;
+ 		DataSourceView currentView;
++		bool viewValid;
+ 
+ 		protected DataBoundControl ()
+ 		{
+@@ -83,30 +84,28 @@ protected virtual IDataSource GetDataSource ()
+ 		
+ 		protected virtual DataSourceView GetData ()
+ 		{
+-			if (currentView == null)
++			if (currentView == null || !viewValid)
+ 				UpdateViewData ();
+ 			return currentView;
+ 		}
+ 		
+ 		DataSourceView InternalGetData ()
+ 		{
+-			if (currentView != null)
++			if (currentView != null && viewValid)
+ 				return currentView;
+ 			
+ 			if (DataSource != null && IsBoundUsingDataSourceID)
+ 				throw new HttpException ("Control bound using both DataSourceID and DataSource properties.");
+ 			
+-			IDataSource ds = GetDataSource ();
+-			if (ds != null)
+-				return ds.GetView (DataMember);
+-			else
+-				return null; 
++			// A control that is not bound to anything gets an empty view, not none
++			IDataSource ds = GetDataSource () ?? new CollectionDataSource (DataSourceResolver.ResolveDataSource (DataSource, DataMember));
++			return ds.GetView (DataMember);
+ 		}
+ 		
+ 		protected override void OnDataPropertyChanged ()
+ 		{
++			viewValid = false;	// the old view is kept until the new one is there, to stop listening to it
+ 			base.OnDataPropertyChanged ();
+-			currentView = null;
+ 		}
+ 		
+ 		protected virtual void OnDataSourceViewChanged (object sender, EventArgs e)
+@@ -154,6 +153,7 @@ void UpdateViewData ()
+ 			DataSourceView view = InternalGetData ();
+ 			if (view != currentView)
+ 				currentView = view;
++			viewValid = true;
+ 
+ 			if (currentView != null)
+ 				currentView.DataSourceViewChanged += new EventHandler (OnDataSourceViewChanged);
+@@ -190,7 +190,10 @@ protected override void ValidateDataSource (object dataSource)
+ 		[WebCategoryAttribute ("Data")]
+ 		public virtual string DataMember {
+ 			get { return ViewState.GetString ("DataMember", String.Empty); }
+-			set { ViewState["DataMember"] = value; }
++			set {
++				ViewState["DataMember"] = value;
++				OnDataPropertyChanged ();	// from now on another view has to be asked
++			}
+ 		}
+ 
+ 		[IDReferencePropertyAttribute (typeof(DataSourceControl))]
+diff --git a/mcs/class/System.Web/System.Web.UI.WebControls/HierarchicalDataBoundControl.cs b/mcs/class/System.Web/System.Web.UI.WebControls/HierarchicalDataBoundControl.cs
+index ae6bf97c..77e5248b 100644
+--- a/mcs/class/System.Web/System.Web.UI.WebControls/HierarchicalDataBoundControl.cs
++++ b/mcs/class/System.Web/System.Web.UI.WebControls/HierarchicalDataBoundControl.cs
+@@ -116,6 +116,8 @@ protected internal override void OnLoad (EventArgs e)
+ 
+ 		void Initialize ()
+ 		{
++			if (Page == null)	// taken off the page before its turn came
++				return;
+ 			if (!Page.IsPostBack || (IsViewStateEnabled && !IsDataBound))
+ 				RequiresDataBinding = true;
+ 
+diff --git a/mcs/class/System.Web/System.Web.UI/ClientScriptManager.cs b/mcs/class/System.Web/System.Web.UI/ClientScriptManager.cs
+index ed29aded..ffdb4baf 100644
+--- a/mcs/class/System.Web/System.Web.UI/ClientScriptManager.cs
++++ b/mcs/class/System.Web/System.Web.UI/ClientScriptManager.cs
+@@ -53,6 +53,7 @@ public sealed partial class ClientScriptManager
+ 		ScriptEntry submitStatements;
+ 		Page ownerPage;
+ 		int [] eventValidationValues;
++		string eventValidationField;	// as it came with the request, not looked at yet
+ 		int eventValidationPos = 0;
+ 		Hashtable expandoAttributes;
+ 		bool _hasRegisteredForEventValidationOnCallback;
+@@ -480,8 +481,10 @@ public void RegisterForEventValidation (string uniqueId, string argument)
+ 				return;
+ 			if (uniqueId == null || uniqueId.Length == 0)
+ 				return;
+-			if (page.IsCallback)
++			if (page.IsCallback) {
+ 				_hasRegisteredForEventValidationOnCallback = true;
++				EnsureEventValidationState ();
++			}
+ 			else if (!_pageInRender)
+ 				throw new InvalidOperationException ("RegisterForEventValidation may only be called from the Render method");
+ 
+@@ -510,6 +513,7 @@ public void ValidateEvent (string uniqueId, string argument)
+ 				throw new ArgumentException ("must not be null or empty", "uniqueId");
+ 			if (!OwnerPage.EnableEventValidation)
+ 				return;
++			EnsureEventValidationState ();
+ 			if (eventValidationValues == null)
+ 				throw InvalidPostBackException ();
+ 			
+@@ -569,8 +573,17 @@ internal void RestoreEventValidationState (string fieldValue)
+ 			Page page = OwnerPage;
+ 			if (!page.EnableEventValidation || fieldValue == null || fieldValue.Length == 0)
+ 				return;
+-			IStateFormatter fmt = page.GetFormatter ();
+-			eventValidationValues = (int []) fmt.Deserialize (fieldValue);
++			eventValidationField = fieldValue;
++		}
++
++		// Read when somebody has an event to check, as in .NET. Most pages send the field without ever needing it, some even twice
++		void EnsureEventValidationState ()
++		{
++			string field = eventValidationField;
++			if (field == null)
++				return;
++			eventValidationField = null;
++			eventValidationValues = (int []) OwnerPage.GetFormatter ().Deserialize (field);
+ 			eventValidationPos = eventValidationValues.Length;
+ 		}
+ 		
+diff --git a/mcs/class/System.Web/System.Web.UI/Control.cs b/mcs/class/System.Web/System.Web.UI/Control.cs
+index 6a166f43..f9397e88 100644
+--- a/mcs/class/System.Web/System.Web.UI/Control.cs
++++ b/mcs/class/System.Web/System.Web.UI/Control.cs
+@@ -1069,22 +1069,9 @@ protected virtual Control FindControl (string id, int pathOffset)
+ 			
+ 			int separatorIdx = id.IndexOf (IdSeparator, pathOffset);
+ 			if (separatorIdx == -1) {
+-				// If there are no separators in the id, we must first check whether
+-				// any direct descendant control with that id exists before
+-				// attempting to look in our naming container
+-				Control ctl = LookForControlByName (pathOffset > 0 ? id.Substring (pathOffset) : id);
+-				if (ctl != null)
+-					return ctl;
+-				
+-				if (pathOffset == 0) {
+-					namingContainer = NamingContainer;
+-					if (namingContainer != null) {
+-						ctl = namingContainer.FindControl (id);
+-						if (ctl != null)
+-							return ctl;
+-					}
+-				}
+-				return null;
++				// Only this container's own controls: "the method does not search throughout a hierarchy of controls".
++				// Going on in the containers above ended in an endless loop when one of them asks its parts first.
++				return LookForControlByName (pathOffset > 0 ? id.Substring (pathOffset) : id);
+ 			}
+ 
+ 			string idfound = id.Substring (pathOffset, separatorIdx - pathOffset);
+diff --git a/mcs/class/System.Web/System.Web.UI/ControlBuilder.cs b/mcs/class/System.Web/System.Web.UI/ControlBuilder.cs
+index c250639c..902d25b1 100644
+--- a/mcs/class/System.Web/System.Web.UI/ControlBuilder.cs
++++ b/mcs/class/System.Web/System.Web.UI/ControlBuilder.cs
+@@ -617,7 +617,7 @@ ControlBuilder CreatePropertyBuilder (string propName, TemplateParser parser, ID
+ 				builder = CreateBuilderFromType (parser, parentBuilder, propType, prop.Name,
+ 								 null, atts, line, fileName);
+ 				builder.isProperty = true;
+-				builder.isPropertyWritable = prop.CanWrite;
++				builder.isPropertyWritable = prop.GetSetMethod () != null;
+ 				if (idx >= 0)
+ 					builder.originalTagName = propName;
+ 				return builder;
+@@ -627,7 +627,7 @@ ControlBuilder CreatePropertyBuilder (string propName, TemplateParser parser, ID
+ 			builder.fileName = fileName;
+ 			builder.line = line;
+ 			builder.isProperty = true;
+-			builder.isPropertyWritable = prop.CanWrite;
++			builder.isPropertyWritable = prop.GetSetMethod () != null;
+ 			if (idx >= 0)
+ 				builder.originalTagName = propName;
+ 			return builder;
+diff --git a/mcs/class/System.Web/System.Web.UI/DataSourceControl.cs b/mcs/class/System.Web/System.Web.UI/DataSourceControl.cs
+index 803a60e2..bcc1154e 100644
+--- a/mcs/class/System.Web/System.Web.UI/DataSourceControl.cs
++++ b/mcs/class/System.Web/System.Web.UI/DataSourceControl.cs
+@@ -51,7 +51,7 @@ protected DataSourceControl()
+ 		[EditorBrowsable (EditorBrowsableState.Never)]
+ 		public override void ApplyStyleSheetSkin (Page page)
+ 		{
+-			throw new NotImplementedException ();
++			base.ApplyStyleSheetSkin (page);
+ 		}
+ 
+ 		protected override ControlCollection CreateControlCollection ()
+diff --git a/mcs/class/System.Web/System.Web.UI/LosFormatter.cs b/mcs/class/System.Web/System.Web.UI/LosFormatter.cs
+index 4af2e54b..73cbc059 100644
+--- a/mcs/class/System.Web/System.Web.UI/LosFormatter.cs
++++ b/mcs/class/System.Web/System.Web.UI/LosFormatter.cs
+@@ -30,8 +30,10 @@
+ 
+ using System.Configuration;
+ using System.IO;
++using System.Security.Cryptography;
+ using System.Security.Permissions;
+ using System.Text;
++using System.Web.Configuration;
+ using System.Web.Util;
+ 
+ namespace System.Web.UI {
+@@ -59,16 +61,17 @@ public LosFormatter (bool enableMac, byte[] macKeyModifier)
+ 			}
+ 		}
+ 
+-		private void SetMacKey (byte[] macKeyModifier)
++		// The modifier makes a key for this formatter alone. The site's own key must not change: sign-in tickets and pages depend on it.
++		void SetMacKey (byte[] macKeyModifier)
+ 		{
+-			try {
+-				osf.Section.ValidationKey = MachineKeySectionUtils.GetHexString (macKeyModifier);
+-			}
+-			catch (ArgumentException) {
+-			}
+-			catch (ConfigurationErrorsException) {
+-				// bad key (e.g. size), default key will be used
+-			}
++			MachineKeySection site = osf.Section;
++			var own = new MachineKeySection ();
++			own.ValidationAlgorithm = site.ValidationAlgorithm;
++			own.Decryption = site.Decryption;
++			own.DecryptionKey = MachineKeySectionUtils.GetHexString (site.GetDecryptionKey ());
++			using (var hash = new HMACSHA256 (site.GetValidationKey ()))
++				own.ValidationKey = MachineKeySectionUtils.GetHexString (hash.ComputeHash (macKeyModifier));
++			osf.Section = own;
+ 		}
+ 
+ 		public object Deserialize (Stream stream)
+diff --git a/mcs/class/System.Web/System.Web.UI/Page.cs b/mcs/class/System.Web/System.Web.UI/Page.cs
+index eeb8a37d..3c15c0ee 100644
+--- a/mcs/class/System.Web/System.Web.UI/Page.cs
++++ b/mcs/class/System.Web/System.Web.UI/Page.cs
+@@ -84,7 +84,7 @@ public partial class Page : TemplateControl, IHttpHandler
+ 	string _savedViewState;
+ 	List <string> _requiresPostBack;
+ 	List <string> _requiresPostBackCopy;
+-	List <IPostBackDataHandler> requiresPostDataChanged;
++	ArrayList _changedPostDataConsumers;	// programs look for this name and type, as in the .NET Framework
+ 	IPostBackEventHandler requiresRaiseEvent;
+ 	IPostBackEventHandler formPostedRequiresRaiseEvent;
+ 	NameValueCollection secondPostData;
+@@ -1102,6 +1102,9 @@ internal void OnFormPostRender (HtmlTextWriter writer, string formUniqueID)
+ 
+ 	void ProcessPostData (NameValueCollection data, bool second)
+ 	{
++		// Always there while a form is processed: page classes of other makers add to it
++		if (_changedPostDataConsumers == null)
++			_changedPostDataConsumers = new ArrayList ();
+ 		NameValueCollection requestValues = _requestValueCollection == null ? new NameValueCollection (SecureHashCodeProvider.DefaultInvariant, CaseInsensitiveComparer.DefaultInvariant) : _requestValueCollection;
+ 		
+ 		if (data != null && data.Count > 0) {
+@@ -1126,11 +1129,8 @@ void ProcessPostData (NameValueCollection data, bool second)
+ 						continue;
+ 					}
+ 		
+-					if (pbdh.LoadPostData (id, requestValues) == true) {
+-						if (requiresPostDataChanged == null)
+-							requiresPostDataChanged = new List <IPostBackDataHandler> ();
+-						requiresPostDataChanged.Add (pbdh);
+-					}
++					if (pbdh.LoadPostData (id, requestValues) == true)
++						_changedPostDataConsumers.Add (pbdh);
+ 				
+ 					if (_requiresPostBackCopy != null)
+ 						_requiresPostBackCopy.Remove (id);
+@@ -1150,12 +1150,8 @@ void ProcessPostData (NameValueCollection data, bool second)
+ 				IPostBackDataHandler pbdh = FindControl (id, true) as IPostBackDataHandler;
+ 				if (pbdh != null) {			
+ 					_requiresPostBackCopy.Remove (id);
+-					if (pbdh.LoadPostData (id, requestValues)) {
+-						if (requiresPostDataChanged == null)
+-							requiresPostDataChanged = new List <IPostBackDataHandler> ();
+-	
+-						requiresPostDataChanged.Add (pbdh);
+-					}
++					if (pbdh.LoadPostData (id, requestValues))
++						_changedPostDataConsumers.Add (pbdh);
+ 				} else if (!second) {
+ 					if (list1 == null)
+ 						list1 = new List <string> ();
+@@ -1510,13 +1506,16 @@ void RaisePostBackEvents ()
+ 
+ 	internal void RaiseChangedEvents ()
+ 	{
+-		if (requiresPostDataChanged == null)
++		if (_changedPostDataConsumers == null)
+ 			return;
+ 
+-		foreach (IPostBackDataHandler ipdh in requiresPostDataChanged)
+-			ipdh.RaisePostDataChangedEvent ();
++		for (int i = 0; i < _changedPostDataConsumers.Count; i++) {
++			var ipdh = _changedPostDataConsumers [i] as IPostBackDataHandler;
++			if (ipdh != null)
++				ipdh.RaisePostDataChangedEvent ();
++		}
+ 
+-		requiresPostDataChanged = null;
++		_changedPostDataConsumers = null;
+ 	}
+ 
+ 	[EditorBrowsable (EditorBrowsableState.Advanced)]
+diff --git a/mcs/class/System.Web/System.Web.UI/SessionPageStatePersister.cs b/mcs/class/System.Web/System.Web.UI/SessionPageStatePersister.cs
+index ab12a319..928cf68b 100644
+--- a/mcs/class/System.Web/System.Web.UI/SessionPageStatePersister.cs
++++ b/mcs/class/System.Web/System.Web.UI/SessionPageStatePersister.cs
+@@ -28,25 +28,49 @@
+ // WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+ //
+ 
++using System.Collections;
++using System.Web.SessionState;
+ using System.Web.UI;
+ 
+ namespace System.Web.UI
+ {
++	// Keeps the view state of the last few pages in the session and sends only its key to the browser
+ 	public class SessionPageStatePersister : PageStatePersister
+ 	{
+-		public SessionPageStatePersister (Page page):base(page)
++		const string StateKey = "__SESSIONVIEWSTATE";
++		const string QueueKey = "__VIEWSTATEQUEUE";
++		const int HistorySize = 9;
++
++		public SessionPageStatePersister (Page page) : base (page)
+ 		{
+-			throw new NotImplementedException ();
++			if (page.Session == null)
++				throw new ArgumentException ("The page has no session.");
+ 		}
+ 
+ 		public override void Load ()
+ 		{
+-			throw new NotImplementedException ();
++			string raw = Page.RawViewState;
++			if (String.IsNullOrEmpty (raw))
++				return;
++			Pair sent = StateFormatter.Deserialize (raw) as Pair;
++			if (sent == null)
++				return;
++			ViewState = Page.Session [StateKey + (string) sent.First];
++			ControlState = sent.Second;
+ 		}
+ 
+ 		public override void Save ()
+ 		{
+-			throw new NotImplementedException ();
++			string id = DateTime.UtcNow.Ticks.ToString ("x");
++			HttpSessionState session = Page.Session;
++			session [StateKey + id] = ViewState;
++			Queue queue = session [QueueKey] as Queue;
++			if (queue == null)
++				session [QueueKey] = queue = new Queue ();
++			queue.Enqueue (StateKey + id);
++			while (queue.Count > HistorySize)
++				session.Remove ((string) queue.Dequeue ());
++			Page.RawViewState = StateFormatter.Serialize (new Pair (id, ControlState));
+ 		}
+ 	}
+ }
+diff --git a/mcs/class/System.Web/System.Web.UI/SimpleWebHandlerParser.cs b/mcs/class/System.Web/System.Web.UI/SimpleWebHandlerParser.cs
+index 5ae23dbf..e52c2645 100644
+--- a/mcs/class/System.Web/System.Web.UI/SimpleWebHandlerParser.cs
++++ b/mcs/class/System.Web/System.Web.UI/SimpleWebHandlerParser.cs
+@@ -350,10 +350,17 @@ internal virtual Assembly AddAssemblyByName (string name, ILocation location)
+ 
+ 			Exception ex = null;
+ 			try {
+-				assembly = Assembly.LoadWithPartialName (name);
++				assembly = Assembly.Load (name);	// as TemplateParser does for pages; the next step only knows the global cache
+ 			} catch (Exception e) {
+ 				ex = e;
+-				assembly = null;
++			}
++			if (assembly == null) {
++				try {
++					assembly = Assembly.LoadWithPartialName (name);
++				} catch (Exception e) {
++					ex = e;
++					assembly = null;
++				}
+ 			}
+ 
+ 			if (assembly == null)
+diff --git a/mcs/class/System.Web/System.Web.Util/HttpEncoder.cs b/mcs/class/System.Web/System.Web.Util/HttpEncoder.cs
+index abf62385..5378225c 100644
+--- a/mcs/class/System.Web/System.Web.Util/HttpEncoder.cs
++++ b/mcs/class/System.Web/System.Web.Util/HttpEncoder.cs
+@@ -191,9 +191,8 @@ string UrlPathEncode (string value)
+ 				return value;
+ 
+ 			MemoryStream result = new MemoryStream ();
+-			int length = value.Length;
+-			for (int i = 0; i < length; i++)
+-				UrlPathEncodeChar (value [i], result);
++			foreach (byte b in Encoding.UTF8.GetBytes (value))	// not character by character: some consist of two
++				UrlPathEncodeByte (b, result);
+ 			
+ 			return Encoding.ASCII.GetString (result.ToArray ());
+ 		}
+@@ -331,128 +330,11 @@ internal static string HtmlAttributeEncode (string s)
+ 			return output.ToString();
+ 		}
+ 		
++		// The core library has the version of the .NET Framework. The one that stood here lost text ("&#x25BC" without a semicolon
++		// became "&#") and didn't know &apos; or characters beyond the first 65,536, such as emoji
+ 		internal static string HtmlDecode (string s)
+ 		{
+-			if (s == null)
+-				return null;
+-
+-			if (s.Length == 0)
+-				return String.Empty;
+-			
+-			if (s.IndexOf ('&') == -1)
+-				return s;
+-			StringBuilder rawEntity = new StringBuilder ();
+-			StringBuilder entity = new StringBuilder ();
+-			StringBuilder output = new StringBuilder ();
+-			int len = s.Length;
+-			// 0 -> nothing,
+-			// 1 -> right after '&'
+-			// 2 -> between '&' and ';' but no '#'
+-			// 3 -> '#' found after '&' and getting numbers
+-			int state = 0;
+-			int number = 0;
+-			bool is_hex_value = false;
+-			bool have_trailing_digits = false;
+-	
+-			for (int i = 0; i < len; i++) {
+-				char c = s [i];
+-				if (state == 0) {
+-					if (c == '&') {
+-						entity.Append (c);
+-						rawEntity.Append (c);
+-						state = 1;
+-					} else {
+-						output.Append (c);
+-					}
+-					continue;
+-				}
+-
+-				if (c == '&') {
+-					state = 1;
+-					if (have_trailing_digits) {
+-						entity.Append (number.ToString (Helpers.InvariantCulture));
+-						have_trailing_digits = false;
+-					}
+-
+-					output.Append (entity.ToString ());
+-					entity.Length = 0;
+-					entity.Append ('&');
+-					continue;
+-				}
+-
+-				if (state == 1) {
+-					if (c == ';') {
+-						state = 0;
+-						output.Append (entity.ToString ());
+-						output.Append (c);
+-						entity.Length = 0;
+-					} else {
+-						number = 0;
+-						is_hex_value = false;
+-						if (c != '#') {
+-							state = 2;
+-						} else {
+-							state = 3;
+-						}
+-						entity.Append (c);
+-						rawEntity.Append (c);
+-					}
+-				} else if (state == 2) {
+-					entity.Append (c);
+-					if (c == ';') {
+-						string key = entity.ToString ();
+-						if (key.Length > 1 && Entities.ContainsKey (key.Substring (1, key.Length - 2)))
+-							key = Entities [key.Substring (1, key.Length - 2)].ToString ();
+-
+-						output.Append (key);
+-						state = 0;
+-						entity.Length = 0;
+-						rawEntity.Length = 0;
+-					}
+-				} else if (state == 3) {
+-					if (c == ';') {
+-						if (number == 0)
+-							output.Append (rawEntity.ToString () + ";");
+-						else
+-						if (number > 65535) {
+-							output.Append ("&#");
+-							output.Append (number.ToString (Helpers.InvariantCulture));
+-							output.Append (";");
+-						} else {
+-							output.Append ((char) number);
+-						}
+-						state = 0;
+-						entity.Length = 0;
+-						rawEntity.Length = 0;
+-						have_trailing_digits = false;
+-					} else if (is_hex_value &&  Uri.IsHexDigit(c)) {
+-						number = number * 16 + Uri.FromHex(c);
+-						have_trailing_digits = true;
+-						rawEntity.Append (c);
+-					} else if (Char.IsDigit (c)) {
+-						number = number * 10 + ((int) c - '0');
+-						have_trailing_digits = true;
+-						rawEntity.Append (c);
+-					} else if (number == 0 && (c == 'x' || c == 'X')) {
+-						is_hex_value = true;
+-						rawEntity.Append (c);
+-					} else {
+-						state = 2;
+-						if (have_trailing_digits) {
+-							entity.Append (number.ToString (Helpers.InvariantCulture));
+-							have_trailing_digits = false;
+-						}
+-						entity.Append (c);
+-					}
+-				}
+-			}
+-
+-			if (entity.Length > 0) {
+-				output.Append (entity.ToString ());
+-			} else if (have_trailing_digits) {
+-				output.Append (number.ToString (Helpers.InvariantCulture));
+-			}
+-			return output.ToString ();
++			return System.Net.WebUtility.HtmlDecode (s);
+ 		}
+ 
+ 		internal static bool NotEncoded (char c)
+@@ -512,25 +394,14 @@ internal static bool NotEncoded (char c)
+ 				result.WriteByte ((byte)c);
+ 		}
+ 
+-		internal static void UrlPathEncodeChar (char c, Stream result)
++		static void UrlPathEncodeByte (byte b, Stream result)
+ 		{
+-			if (c < 33 || c > 126) {
+-				byte [] bIn = Encoding.UTF8.GetBytes (c.ToString ());
+-				for (int i = 0; i < bIn.Length; i++) {
+-					result.WriteByte ((byte) '%');
+-					int idx = ((int) bIn [i]) >> 4;
+-					result.WriteByte ((byte) hexChars [idx]);
+-					idx = ((int) bIn [i]) & 0x0F;
+-					result.WriteByte ((byte) hexChars [idx]);
+-				}
+-			}
+-			else if (c == ' ') {
++			if (b < 33 || b > 126) {
+ 				result.WriteByte ((byte) '%');
+-				result.WriteByte ((byte) '2');
+-				result.WriteByte ((byte) '0');
+-			}
+-			else
+-				result.WriteByte ((byte) c);
++				result.WriteByte ((byte) hexChars [b >> 4]);
++				result.WriteByte ((byte) hexChars [b & 0x0F]);
++			} else
++				result.WriteByte (b);
+ 		}
+ 		
+ 		static void InitEntities ()
+diff --git a/mcs/class/System.Web/System.Web.Util/RuntimeHelpers.cs b/mcs/class/System.Web/System.Web.Util/RuntimeHelpers.cs
+index 1f06bfb0..392695b2 100644
+--- a/mcs/class/System.Web/System.Web.Util/RuntimeHelpers.cs
++++ b/mcs/class/System.Web/System.Web.Util/RuntimeHelpers.cs
+@@ -95,20 +95,8 @@ static RuntimeHelpers ()
+ 					}
+ 				}
+ 			} else {
+-				string mono_iomap = Environment.GetEnvironmentVariable ("MONO_IOMAP");
+-				if (!String.IsNullOrEmpty (mono_iomap)) {
+-					if (mono_iomap == "all")
+-						CaseInsensitive = true;
+-					else {
+-						string[] parts = mono_iomap.Split (':');
+-						foreach (string p in parts) {
+-							if (p == "all" || p == "case") {
+-								CaseInsensitive = true;
+-								break;
+-							}
+-						}
+-					}
+-				}
++				// A site written for Windows mixes upper and lower case in its addresses, links and settings
++				CaseInsensitive = true;
+ 			}
+ 
+ 			if (CaseInsensitive) {
+diff --git a/mcs/class/System.Web/System.Web.dll.sources b/mcs/class/System.Web/System.Web.dll.sources
+index 37165cca..53f58ce6 100644
+--- a/mcs/class/System.Web/System.Web.dll.sources
++++ b/mcs/class/System.Web/System.Web.dll.sources
+@@ -496,6 +496,7 @@ System.Web.SessionState_2.0/SessionStateModule.cs
+ System.Web.SessionState_2.0/SessionStateServerHandler.cs
+ System.Web.SessionState_2.0/SessionStateStoreData.cs
+ System.Web.SessionState_2.0/SessionStateStoreProviderBase.cs
++System.Web.SessionState_2.0/ISessionStateModule.cs
+ System.Web.SessionState_2.0/SessionStateUtility.cs
+ System.Web.SessionState_2.0/StateServerItem.cs
+ System.Web/SiteMap.cs
+@@ -1453,3 +1454,11 @@ ReferenceSources/SR.cs
+ ../referencesource/System.Web/UI/WebControls/WizardSideBarListControlItemEventArgs.cs
+ ../referencesource/System.Web/UI/WebControls/WizardSideBarListControlItem.cs
+ ../referencesource/System.Web/Security/Cryptography/ICryptoService.cs
++System.Web.SessionState_2.0/InProcSessionStateStore.cs
++System.Web/CurrentBrowsers.cs
++System.Web/FrameworkPrivates.cs
++System.Web/RequestSubscription.cs
++System.Web/WrapperAdditions.cs
++System.Web/RequestThreadContext.cs
++System.Web/AddressValues.cs
++System.Web/WebSocketSupport.cs
+diff --git a/mcs/class/System.Web/System.Web/AddressValues.cs b/mcs/class/System.Web/System.Web/AddressValues.cs
+new file mode 100644
+index 00000000..cf900f96
+--- /dev/null
++++ b/mcs/class/System.Web/System.Web/AddressValues.cs
+@@ -0,0 +1,73 @@
++//
++// System.Web.AddressValues
++//
++// Values that travel in the address instead of in a cookie, for example "/app/(W(1))/page.aspx" or "/app/(S(id)F(ticket))/page.aspx".
++// On Windows a filter in IIS takes them out before the application sees the address, passes them on in the request header
++// AspFilterSessionId, and the application's own links get them back through Response.ApplyAppPathModifier.
++//
++
++using System.Web.Util;
++
++namespace System.Web
++{
++	static class AddressValues
++	{
++		// "/app/(W(1))/page.aspx?x=1" gives "/app/page.aspx?x=1" and values "W(1)". Any other address comes back unchanged.
++		public static string TakeOut (string address, out string values)
++		{
++			values = null;
++			if (address == null || address.IndexOf ("/(", StringComparison.Ordinal) < 0)
++				return address;
++
++			int query = address.IndexOf ('?');
++			int limit = query < 0 ? address.Length : query;
++			string root = HttpRuntime.AppDomainAppVirtualPath;
++			int start = root == null || root.Length < 2 ? 0 : root.Length;
++			if (start > 0 && !StrUtils.StartsWith (address, root, true))
++				return address;
++
++			if (start + 2 >= limit || address [start] != '/' || address [start + 1] != '(')
++				return address;
++
++			int first = start + 2, pos = first;
++			while (pos < limit && address [pos] != ')') {
++				// one letter that names the value, then the value in brackets
++				if (!Char.IsLetter (address [pos]) || pos + 1 >= limit || address [pos + 1] != '(')
++					return address;
++				int end = address.IndexOfAny (closing, pos + 2, limit - pos - 2);
++				if (end < 0 || address [end] != ')')
++					return address;
++				pos = end + 1;
++			}
++			if (pos == first || pos >= limit || (pos + 1 < limit && address [pos + 1] != '/'))
++				return address;
++
++			values = address.Substring (first, pos - first);
++			string rest = pos + 1 < limit ? address.Substring (pos + 1) : "/" + address.Substring (limit);
++			return address.Substring (0, start) + rest;
++		}
++
++		static readonly char [] closing = { ')', '(', '/' };
++
++		// The other way round: an address inside the application gets the values of the request it is written for.
++		public static string PutIn (string address, string values)
++		{
++			string part = "(" + values + ")";
++			if (address.IndexOf (part, StringComparison.Ordinal) >= 0)
++				return address;
++
++			string root = HttpRuntime.AppDomainAppVirtualPath;
++			int start = root == null || root.Length < 2 ? 0 : root.Length;
++			if (address.Length == 0 || address [0] != '/' || (start > 0 && !StrUtils.StartsWith (address, root, true)))
++				return address;
++
++			if (address.Length > start && address [start] != '/' && address [start] != '?')
++				return address;	// "/application2" isn't inside "/app"
++
++			string rest = address.Substring (start);
++			if (rest.Length == 0 || rest [0] != '/')
++				rest = "/" + rest;
++			return address.Substring (0, start) + "/" + part + rest;
++		}
++	}
++}
+diff --git a/mcs/class/System.Web/System.Web/CapabilitiesLoader.cs b/mcs/class/System.Web/System.Web/CapabilitiesLoader.cs
+index 4f82dfe0..8ea308af 100644
+--- a/mcs/class/System.Web/System.Web/CapabilitiesLoader.cs
++++ b/mcs/class/System.Web/System.Web/CapabilitiesLoader.cs
+@@ -302,6 +302,11 @@ public static Hashtable GetCapabilities (string userAgent)
+ 				return defaultCaps;
+ 
+ 			Hashtable userBrowserCaps = (Hashtable) (userAgentsCache.Contains(userAgent)? userAgentsCache [userAgent] : null);
++			if (userBrowserCaps == null) {
++				var current = new Hashtable (defaultCaps, StringComparer.OrdinalIgnoreCase);
++				if (CurrentBrowsers.Describe (userAgent, current))
++					userBrowserCaps = current;
++			}
+ 			if (userBrowserCaps == null) {
+ 				foreach (BrowserData bd in alldata) {
+ 					if (bd.IsMatch (userAgent)) {
+diff --git a/mcs/class/System.Web/System.Web/CurrentBrowsers.cs b/mcs/class/System.Web/System.Web/CurrentBrowsers.cs
+new file mode 100644
+index 00000000..58fd08bd
+--- /dev/null
++++ b/mcs/class/System.Web/System.Web/CurrentBrowsers.cs
+@@ -0,0 +1,66 @@
++//
++// CurrentBrowsers: what the .NET Framework's own browser files say about the browsers in use today.
++//
++// Mono's browscap.ini ends in 2009. It knows no Chrome and no Edge, so pages take a current browser for one that
++// can do nothing. The .NET Framework reads the version from the browser's name line, which works for later ones too.
++//
++using System.Collections;
++using System.Text.RegularExpressions;
++using System.Web.Util;
++
++namespace System.Web
++{
++	static class CurrentBrowsers
++	{
++		static readonly string [,] names = {
++			{ "Firefox", @"Firefox/(?<version>(?<major>\d+)(\.(?<minor>\d+))?[\w\.]*)" },
++			{ "Chrome", @"(Chrome|CriOS)/(?<version>(?<major>\d+)(\.(?<minor>\d+))?[\w\.]*)" },	// new Edge and Opera say "Chrome" as well
++			{ "Safari", @"Version/(?<version>(?<major>\d+)(\.(?<minor>\d+))?[\w\.]*).* Safari/" },
++			{ "Safari", @"(iPhone|iPad|Macintosh).*AppleWebKit/(?<version>(?<major>\d+)(\.(?<minor>\d+))?)" }	// inside an app
++		};
++
++		internal static bool Describe (string userAgent, Hashtable caps)
++		{
++			if (!userAgent.StartsWith ("Mozilla/5.0 (", StringComparison.Ordinal))
++				return false;
++
++			for (int i = 0; i < names.GetLength (0); i++) {
++				Match m = Regex.Match (userAgent, names [i, 1]);
++				if (!m.Success)
++					continue;
++
++				string major = m.Groups ["major"].Value, minor = m.Groups ["minor"].Success ? m.Groups ["minor"].Value : "0";
++				bool windows = userAgent.IndexOf ("Windows NT", StringComparison.Ordinal) != -1;
++				bool mobile = userAgent.IndexOf ("Mobile", StringComparison.Ordinal) != -1;
++
++				caps ["browser"] = names [i, 0];
++				caps ["browsers"] = new ArrayList { "Default", "Mozilla", names [i, 0] };
++				caps ["type"] = names [i, 0] + major;
++				caps ["version"] = m.Groups ["version"].Value;
++				caps ["majorver"] = caps ["majorversion"] = major;
++				caps ["minorver"] = caps ["minorversion"] = "0." + minor;
++				caps ["minorversionstring"] = minor;
++				caps ["platform"] = windows ? "WinNT" : userAgent.IndexOf ("Mac OS X", StringComparison.Ordinal) != -1 ? "MacPPC" : userAgent.IndexOf ("Linux", StringComparison.Ordinal) != -1 ? "UNIX" : "Unknown";
++				caps ["win32"] = windows ? "True" : "False";
++				caps ["ismobiledevice"] = mobile ? "True" : "False";
++				caps ["ecmascriptversion"] = "3.0";
++				caps ["w3cdomversion"] = "1.0";
++				caps ["cssversion"] = "3";
++				caps ["inputtype"] = "keyboard";
++				caps ["maximumrenderedpagesize"] = "300000";
++				caps ["screenbitdepth"] = "8";
++				caps ["preferredrenderingtype"] = "html32";
++				foreach (string yes in new [] {
++					"cookies", "frames", "iframes", "iscolor", "javaapplets", "javascript", "supportsaccesskeyattribute", "supportsbold",
++					"supportscallback", "supportscss", "supportsfontname", "supportsfontsize", "supportsimagesubmit", "supportsitalic",
++					"supportsxmlhttp", "tables", "cancombineformsindeck", "canrenderafterinputorselectelement", "canrenderemptyselects",
++					"canrenderinputandselectelementstogether", "canrendermixedselects", "canrenderoneventandprevelementstogether",
++					"canrenderpostbackcards", "canrendersetvarzerowithmultiselectionlist", "supportsemptystringincookievalue"
++				})
++					caps [yes] = "True";
++				return true;
++			}
++			return false;
++		}
++	}
++}
+diff --git a/mcs/class/System.Web/System.Web/FrameworkPrivates.cs b/mcs/class/System.Web/System.Web/FrameworkPrivates.cs
+new file mode 100644
+index 00000000..b534440b
+--- /dev/null
++++ b/mcs/class/System.Web/System.Web/FrameworkPrivates.cs
+@@ -0,0 +1,130 @@
++//
++// FrameworkPrivates: private members of the .NET Framework's System.Web that programs reach by name.
++//
++// Diagnostics code reads why a site is stopping from HttpRuntime's private fields, a snippet copied into countless
++// sites. The names and types must match; the values mean the same here as there.
++//
++using System.Threading;
++
++namespace System.Web
++{
++	partial class HttpRuntime
++	{
++#pragma warning disable 414
++		static readonly HttpRuntime _theRuntime = new HttpRuntime ();
++		string _shutDownMessage = String.Empty;
++		string _shutDownStack = String.Empty;
++		bool _disposingHttpRuntime;
++#pragma warning restore 414
++
++		// Called once, when the site begins to stop
++		static void NoteShutdown ()
++		{
++			_theRuntime._disposingHttpRuntime = true;
++			_theRuntime._shutDownStack = Environment.StackTrace;
++		}
++	}
++
++	partial class HttpContext
++	{
++		// 0: may not be cancelled now, 1: may be cancelled
++		int _timeoutState;
++#pragma warning disable 414
++		bool _finishPipelineRequestCalled;
++#pragma warning restore 414
++
++		internal void NoteFinished ()
++		{
++			_finishPipelineRequestCalled = true;
++		}
++	}
++
++	// The kind of server a request came in through; only event tracing on Windows uses it
++	enum EtwWorkerRequestType
++	{
++		Undefined = -1,
++		InProc = 0,
++		OutOfProc = 1,
++		IIS7Integrated = 3,
++		Unknown = 999
++	}
++
++	static class EtwTrace
++	{
++#pragma warning disable 414
++		static EtwWorkerRequestType s_WrType = EtwWorkerRequestType.Unknown;
++#pragma warning restore 414
++	}
++
++	class HttpAsyncResult : IAsyncResult
++	{
++		readonly AsyncCallback callback;
++		readonly object state;
++		object result;
++		Exception error;
++
++		internal HttpAsyncResult (AsyncCallback cb, object state)
++		{
++			callback = cb;
++			this.state = state;
++		}
++
++		internal HttpAsyncResult (AsyncCallback cb, object state, bool completed, object result, Exception error)
++			: this (cb, state)
++		{
++			IsCompleted = completed;
++			CompletedSynchronously = completed;
++			this.result = result;
++			this.error = error;
++			if (completed && callback != null)
++				callback (this);
++		}
++
++		public bool IsCompleted { get; private set; }
++		public bool CompletedSynchronously { get; private set; }
++		public object AsyncState { get { return state; } }
++		public WaitHandle AsyncWaitHandle { get { return null; } }	// none in the .NET Framework either
++
++		internal void Complete (bool synchronous, object result, Exception error)
++		{
++			IsCompleted = true;
++			CompletedSynchronously = synchronous;
++			this.result = result;
++			this.error = error;
++			if (callback != null)
++				callback (this);
++		}
++
++		internal object End ()
++		{
++			if (error != null)
++				throw new HttpException (null, error);
++			return result;
++		}
++	}
++}
++
++namespace System.Web.Hosting
++{
++	partial class HostingEnvironment
++	{
++#pragma warning disable 414
++		static readonly HostingEnvironment _theHostingEnvironment = new HostingEnvironment (true);
++#pragma warning restore 414
++
++		// The public constructor refuses to run
++		HostingEnvironment (bool internalUse)
++		{
++		}
++	}
++}
++
++namespace System.Web.Compilation
++{
++	partial class BuildManager
++	{
++#pragma warning disable 414
++		static bool _theBuildManagerInitialized = true;
++#pragma warning restore 414
++	}
++}
+diff --git a/mcs/class/System.Web/System.Web/HeadersCollection.cs b/mcs/class/System.Web/System.Web/HeadersCollection.cs
+index fe2cf558..62520b07 100644
+--- a/mcs/class/System.Web/System.Web/HeadersCollection.cs
++++ b/mcs/class/System.Web/System.Web/HeadersCollection.cs
+@@ -39,27 +39,36 @@ public HeadersCollection(HttpRequest request):base(request)
+ 		{
+ 		}
+ 
+-		public override void Add (string name, string value)
++		// While the headers that came with the request are read in, they are stored as they are. After that the
++		// application may change them, as it can in IIS.
++		bool reading;
++
++		void AllowChange ()
+ 		{
+-			if (IsReadOnly)
+-				throw new PlatformNotSupportedException ();
++			int all = Count;	// makes sure that the request's own headers are in
++			IsReadOnly = false;
++		}
+ 
+-			base.Set (name, value);
++		public override void Add (string name, string value)
++		{
++			if (reading) {
++				base.Set (name, value);
++				return;
++			}
++			AllowChange ();
++			base.Add (name, value);
+ 		}
+ 
+ 		public override void Set (string name, string value)
+ 		{
+-			if (IsReadOnly)
+-				throw new PlatformNotSupportedException ();
+-
++			if (!reading)
++				AllowChange ();
+ 			base.Set (name, value);
+ 		}
+ 
+ 		public override void Remove (string name)
+ 		{
+-			if (IsReadOnly)
+-				throw new PlatformNotSupportedException ();
+-
++			AllowChange ();
+ 			base.Remove (name);
+ 		}
+ 
+@@ -68,6 +77,7 @@ protected override void InsertInfo()
+ 			HttpWorkerRequest worker_request = _request.WorkerRequest;
+ 			if (null != worker_request) 
+ 			{
++				reading = true;
+ 				for (int i = 0; i < HttpWorkerRequest.RequestHeaderMaximum; i++) {
+ 					string hval = worker_request.GetKnownRequestHeader (i);
+ 
+@@ -87,12 +97,15 @@ protected override void InsertInfo()
+ 						Add (unknown [i] [0], unknown [i] [1]);
+ 					}
+ 				}
++				reading = false;
+ 				Protect ();
+ 			}
+ 		}
+ 
+ 		protected override string InternalGet(string name)
+ 		{
++			if (_request.WorkerRequest == null)	// a request a program made up itself, without a web server behind it
++				return null;
+ 			int headerIndex = HttpWorkerRequest.GetKnownRequestHeaderIndex(name);
+ 			string headerValue = null;
+ 			if (headerIndex >= 0)
+diff --git a/mcs/class/System.Web/System.Web/HttpApplication.cs b/mcs/class/System.Web/System.Web/HttpApplication.cs
+index c2fc0ddb..158b1252 100644
+--- a/mcs/class/System.Web/System.Web/HttpApplication.cs
++++ b/mcs/class/System.Web/System.Web/HttpApplication.cs
+@@ -173,7 +173,8 @@ public class HttpApplication : IHttpAsyncHandler, IHttpHandler, IComponent, IDis
+ 		// pipeline from here, or from the the RunHook routine
+ 		//
+ 		bool must_yield;
+-		bool in_begin;
++		int async_state;
++		RequestThreadContext request_context;
+ 
+ 		public virtual event EventHandler Disposed {
+ 			add { nonApplicationEvents.AddHandler (disposedEvent, value); }
+@@ -211,6 +212,7 @@ internal void InitOnce (bool full_init)
+ 					modules = (HttpModulesSection) WebConfigurationManager.GetWebApplicationSection ("system.web/httpModules");
+ 					HttpContext saved = HttpContext.Current;
+ 					HttpContext.Current = new HttpContext (new System.Web.Hosting.SimpleWorkerRequest (String.Empty, String.Empty, new StringWriter()));
++					HttpContext.Current.ApplicationInstance = this;	// modules may ask for it while they start
+ 					if (context == null)
+ 						context = HttpContext.Current;
+ 					HttpModuleCollection coll = modules.LoadModules (this);
+@@ -883,10 +885,15 @@ bool ShouldHandleException (Exception e)
+ 		//
+ 		// If we catch an error, queue this error
+ 		//
++		// Windows keeps failed requests in its event log; here they go to the error output
++		static readonly bool log_errors = Environment.GetEnvironmentVariable ("MONO_ASPNET_LOG_ERRORS") == "1";
++
+ 		internal void ProcessError (Exception e)
+ 		{
+ 			bool first = context.Error == null;
+ 			context.AddError (e);
++			if (log_errors && !(e is ThreadAbortException))
++				Console.Error.WriteLine ("[{0:HH:mm:ss}] error in {1} {2}: {3}", DateTime.Now, context.Request.HttpMethod, context.Request.RawUrl, e);
+ 			if (first && ShouldHandleException (e)) {
+ 				EventHandler eh = nonApplicationEvents [errorEvent] as EventHandler;
+ 				if (eh != null){
+@@ -922,12 +929,17 @@ internal void ProcessError (Exception e)
+ 		// Ticks the clock: next step on the pipeline.
+ 		//
+ 		internal void Tick ()
++		{
++			// One step at a time, and always as this request, whichever thread we are on
++			using (request_context.Enter ())
++				TickInRequest ();
++		}
++
++		void TickInRequest ()
+ 		{
+ 			try {
+-				if (pipeline.MoveNext ()){
+-					if ((bool)pipeline.Current)
+-						PipelineDone ();
+-				}
++				if (pipeline.MoveNext () && (bool) pipeline.Current)
++					PipelineDone ();
+ 			} catch (ThreadAbortException taex) {
+ 				object obj = taex.ExceptionState;
+ 				Thread.ResetAbort ();
+@@ -956,10 +968,13 @@ internal void Tick ()
+ 
+ 		void Resume ()
+ 		{
+-			if (in_begin)
+-				must_yield = false;
+-			else
+-				Tick ();
++			// 0: the step is still being started, 1: finished, 2: the pipeline went away and waits for us
++			if (Interlocked.Exchange (ref async_state, 1) != 2)
++				return;
++
++			// Go on from a fresh thread, as IIS does. The code that has just finished may still have work to do
++			// after telling us, and the last step of the request waits for that work.
++			ThreadPool.UnsafeQueueUserWorkItem (_ => Tick (), null);
+ 		}
+ 		
+ 		//
+@@ -968,29 +983,33 @@ void Resume ()
+ 		//
+ 		void async_callback_completed_cb (IAsyncResult ar)
+ 		{
+-			if (current_ai.end != null){
+-				try {
+-					current_ai.end (ar);
+-				} catch (Exception e) {
+-					ProcessError (e);
++			using (request_context.Enter ()) {
++				if (current_ai.end != null){
++					try {
++						current_ai.end (ar);
++					} catch (Exception e) {
++						ProcessError (e);
++					}
+ 				}
+-			}
+ 
+-			Resume ();
++				Resume ();
++			}
+ 		}
+ 
+ 		void async_handler_complete_cb (IAsyncResult ar)
+ 		{
+ 			IHttpAsyncHandler async_handler = ar != null ? ar.AsyncState as IHttpAsyncHandler : null;
+ 
+-			try {
+-				if (async_handler != null)
+-					async_handler.EndProcessRequest (ar);
+-			} catch (Exception e){
+-				ProcessError (e);
++			using (request_context.Enter ()) {
++				try {
++					if (async_handler != null)
++						async_handler.EndProcessRequest (ar);
++				} catch (Exception e){
++					ProcessError (e);
++				}
++
++				Resume ();
+ 			}
+-			
+-			Resume ();
+ 		}
+ 		
+ 		//
+@@ -1007,12 +1026,10 @@ IEnumerable RunHooks (Delegate list)
+ 					current_ai = (AsyncInvoker) d.Target;
+ 
+ 					try {
+-						must_yield = true;
+-						in_begin = true;
++						async_state = 0;
+ 						context.BeginTimeoutPossible ();
+ 						current_ai.begin (this, EventArgs.Empty, async_callback_completed_cb, current_ai.data);
+ 					} finally {
+-						in_begin = false;
+ 						context.EndTimeoutPossible ();
+ 					}
+ 
+@@ -1020,9 +1037,10 @@ IEnumerable RunHooks (Delegate list)
+ 					// If things are still moving forward, yield this
+ 					// thread now
+ 					//
+-					if (must_yield)
+-						yield return stop_processing;
+-					else if (stop_processing)
++					if (Interlocked.CompareExchange (ref async_state, 2, 0) == 0)
++						yield return false;
++					// The hook may have answered the request while we were away
++					if (stop_processing)
+ 						yield return true;
+ 				} else {
+ 					try {
+@@ -1085,6 +1103,32 @@ void OutputPage ()
+ 			
+ 		}
+ 		
++		// The request is only over when the hooks that work in the background are done as well
++		void RunEndRequestHook (EventHandler d)
++		{
++			AsyncInvoker ai = d.Target as AsyncInvoker;
++			if (ai == null) {
++				d (this, EventArgs.Empty);
++				return;
++			}
++
++			object gate = request_context.Gate;
++			IAsyncResult result = null;
++			bool finished = false;
++			ai.begin (this, EventArgs.Empty, ar => {
++				lock (gate) {
++					result = ar;
++					finished = true;
++					Monitor.PulseAll (gate);
++				}
++			}, ai.data);
++			lock (gate)
++				while (!finished)
++					Monitor.Wait (gate);
++			if (ai.end != null)
++				ai.end (result);
++		}
++
+ 		//
+ 		// Invoked at the end of the pipeline execution
+ 		//
+@@ -1093,20 +1137,30 @@ void PipelineDone ()
+ 			try {
+ 				EventHandler handler = Events [EndRequestEvent] as EventHandler;
+ 				if (handler != null)
+-					handler (this, EventArgs.Empty);
++					foreach (EventHandler d in handler.GetInvocationList ())
++						RunEndRequestHook (d);
+ 			} catch (Exception e){
+ 				ProcessError (e);
+ 			}
+ 
++			bool socket = context.IsWebSocketRequestUpgrading && context.Error == null;
+ 			try {
+-				OutputPage ();
++				if (!socket)
++					OutputPage ();
+ 			} catch (ThreadAbortException taex) {
+ 				ProcessError (taex);
+ 				Thread.ResetAbort ();
+ 			} catch (Exception e) {
+ 				Console.WriteLine ("Internal error: OutputPage threw an exception " + e);
+ 			} finally {
+-				context.WorkerRequest.EndOfRequest();
++				try {
++					context.FireRequestCompleted ();
++				} catch (Exception e) {
++					Console.Error.WriteLine ("A callback for the end of the request failed: " + e);
++				}
++				context.NoteFinished ();
++				if (!socket || !context.GoOnAsWebSocket (context.WorkerRequest.EndOfRequest))
++					context.WorkerRequest.EndOfRequest();
+ 				if (factory != null && context.Handler != null){
+ 					factory.ReleaseHandler (context.Handler);
+ 					context.Handler = null;
+@@ -1309,9 +1363,11 @@ IEnumerator Pipeline ()
+ 			StartTimer ("PreRequestHandlerExecute");
+ 			eventHandler = Events [PreRequestHandlerExecuteEvent];
+ 			if (eventHandler != null)
+-				foreach (bool stop in RunHooks (eventHandler))
++				foreach (bool stop in RunHooks (eventHandler)) {
+ 					if (stop)
+ 						goto release;
++					yield return false;	// a hook is still working in the background
++				}
+ 			StopTimer ();
+ 			
+ 				
+@@ -1331,7 +1387,7 @@ IEnumerator Pipeline ()
+ 					
+ 					if (async_handler != null){
+ 						must_yield = true;
+-						in_begin = true;
++						async_state = 0;
+ 						async_handler.BeginProcessRequest (context, async_handler_complete_cb, handler);
+ 					} else {
+ 						must_yield = false;
+@@ -1342,13 +1398,12 @@ IEnumerator Pipeline ()
+ 				if (context.Error != null)
+ 					throw new TargetInvocationException(context.Error);
+ 			} finally {
+-				in_begin = false;
+ 				context.EndTimeoutPossible ();
+ 			}
+ 			StopTimer ();
+-			if (must_yield)
+-				yield return stop_processing;
+-			else if (stop_processing)
++			if (must_yield && Interlocked.CompareExchange (ref async_state, 2, 0) == 0)
++				yield return false;
++			if (stop_processing)
+ 				goto release;
+ 			
+ 			// These are executed after the application has returned
+@@ -1356,9 +1411,11 @@ IEnumerator Pipeline ()
+ 			StartTimer ("PostRequestHandlerExecute");
+ 			eventHandler = Events [PostRequestHandlerExecuteEvent];
+ 			if (eventHandler != null)
+-				foreach (bool stop in RunHooks (eventHandler))
++				foreach (bool stop in RunHooks (eventHandler)) {
+ 					if (stop)
+ 						goto release;
++					yield return false;	// a hook is still working in the background
++				}
+ 			StopTimer ();
+ 			
+ 		release:
+@@ -1368,8 +1425,11 @@ IEnumerator Pipeline ()
+ #pragma warning disable 219
+ 				foreach (bool stop in RunHooks (eventHandler)) {
+ 					//
+-					// Ignore the stop signal while release the state
++					// Ignore the stop signal while release the state,
++					// but wait for hooks that work in the background
+ 					//
++					if (!stop)
++						yield return false;
+ 					
+ 				}
+ #pragma warning restore 219
+@@ -1515,10 +1575,20 @@ void Start (object x)
+ 				return;
+ 			}
+ 
++			Thread th = Thread.CurrentThread;
++			CultureInfo old_culture = th.CurrentCulture, old_ui_culture = th.CurrentUICulture;
+ 			HttpContext.Current = Context;
+-			PreStart ();
+-			pipeline = Pipeline ();
+-			Tick ();
++			try {
++				PreStart ();
++				request_context = new RequestThreadContext (context);
++				pipeline = Pipeline ();
++				Tick ();
++			} finally {
++				// The request may go on elsewhere; this thread is free again
++				HttpContext.Current = null;
++				th.CurrentCulture = old_culture;
++				th.CurrentUICulture = old_ui_culture;
++			}
+ 		}
+ 
+ 		const string HANDLER_CACHE = "@@HttpHandlerCache@@";
+diff --git a/mcs/class/System.Web/System.Web/HttpApplicationFactory.cs b/mcs/class/System.Web/System.Web/HttpApplicationFactory.cs
+index 597379a9..9e575b87 100644
+--- a/mcs/class/System.Web/System.Web/HttpApplicationFactory.cs
++++ b/mcs/class/System.Web/System.Web/HttpApplicationFactory.cs
+@@ -461,6 +461,12 @@ void InitType (HttpContext context)
+ 		// Multiple-threads might hit this one on startup, and we have
+ 		// to delay-initialize until we have the HttpContext
+ 		//
++		// .NET's name for the next method. Acumatica looks it up by this name when a customization project is published.
++		static IHttpHandler GetApplicationInstance (HttpContext context)
++		{
++			return GetApplication (context);
++		}
++
+ 		internal static HttpApplication GetApplication (HttpContext context)
+ 		{
+ 			HttpApplicationFactory factory = theFactory;
+diff --git a/mcs/class/System.Web/System.Web/HttpContext.cs b/mcs/class/System.Web/System.Web/HttpContext.cs
+index 94648b5e..4c91c5c5 100644
+--- a/mcs/class/System.Web/System.Web/HttpContext.cs
++++ b/mcs/class/System.Web/System.Web/HttpContext.cs
+@@ -70,7 +70,6 @@ public sealed partial class HttpContext : IServiceProvider
+ 		object errors;
+ 		Hashtable items;
+ 		object config_timeout;
+-		int timeout_possible;
+ 		DateTime time_stamp = DateTime.UtcNow;
+ 		Timer timer;
+ 		Thread thread;
+@@ -103,6 +102,8 @@ public HttpContext (HttpWorkerRequest wr)
+ 			request = new HttpRequest (WorkerRequest, this);
+ 			response = new HttpResponse (WorkerRequest, this);
+ 			SessionStateBehavior = SessionStateBehavior.Default;
++			if (request.ValuesInAddress != null)
++				request.SetHeader (System.Web.SessionState.SessionStateModule.HeaderName, request.ValuesInAddress);
+ 		}
+ 
+ 		public HttpContext (HttpRequest request, HttpResponse response)
+@@ -168,11 +169,11 @@ public HttpContext (HttpRequest request, HttpResponse response)
+ 		//
+ 		public static HttpContext Current {
+ 			get {
+-				return (HttpContext) CallContext.GetData ("c");
++				return CallContext.HostContext as HttpContext;
+ 			}
+ 
+ 			set {
+-				CallContext.SetData ("c", value);
++				CallContext.HostContext = value;
+ 			}
+ 		}
+ 
+@@ -681,10 +682,39 @@ internal void SetSession (HttpSessionState state)
+ 			get;
+ 			private set;
+ 		}
++
++		// What a program asked for with SetSessionStateBehavior counts more than what the handler says about itself
++		internal bool RequiresSessionState {
++			get {
++				switch (SessionStateBehavior) {
++					case SessionStateBehavior.Required:
++					case SessionStateBehavior.ReadOnly:
++						return true;
++					case SessionStateBehavior.Disabled:
++						return false;
++					default:
++						return Handler is IRequiresSessionState;
++				}
++			}
++		}
++
++		internal bool ReadOnlySessionState {
++			get {
++				switch (SessionStateBehavior) {
++					case SessionStateBehavior.ReadOnly:
++						return true;
++					case SessionStateBehavior.Required:
++					case SessionStateBehavior.Disabled:
++						return false;
++					default:
++						return Handler is IReadOnlySessionState;
++				}
++			}
++		}
+ 		
+ 		void TimeoutReached(object state) {
+ 			HttpRuntime.QueuePendingRequest (false);
+-			if (Interlocked.CompareExchange (ref timeout_possible, 0, 0) == 0) {
++			if (Interlocked.CompareExchange (ref _timeoutState, 0, 0) == 0) {
+ 				if (timer != null)
+ 					timer.Change(2000, 0);
+ 				return;			
+@@ -707,17 +737,17 @@ internal void SetSession (HttpSessionState state)
+ 		}
+ 
+ 		internal bool TimeoutPossible {
+-			get { return (Interlocked.CompareExchange (ref timeout_possible, 1, 1) == 1); }
++			get { return (Interlocked.CompareExchange (ref _timeoutState, 1, 1) == 1); }
+ 		}
+ 
+ 		internal void BeginTimeoutPossible ()
+ 		{
+-			timeout_possible = 1;
++			_timeoutState = 1;
+ 		}
+ 
+ 		internal void EndTimeoutPossible ()
+ 		{
+-			Interlocked.CompareExchange (ref timeout_possible, 0, 1);
++			Interlocked.CompareExchange (ref _timeoutState, 0, 1);
+ 		}
+ #endregion
+ 	}
+diff --git a/mcs/class/System.Web/System.Web/HttpContextBase.cs b/mcs/class/System.Web/System.Web/HttpContextBase.cs
+index f81db297..f1df25b4 100644
+--- a/mcs/class/System.Web/System.Web/HttpContextBase.cs
++++ b/mcs/class/System.Web/System.Web/HttpContextBase.cs
+@@ -43,7 +43,7 @@ namespace System.Web
+         [TypeForwardedFrom ("System.Web.Abstractions, Version=3.5.0.0, Culture=Neutral, PublicKeyToken=31bf3856ad364e35")]
+ 	[AspNetHostingPermission (SecurityAction.LinkDemand, Level = AspNetHostingPermissionLevel.Minimal)]
+ 	[AspNetHostingPermission (SecurityAction.InheritanceDemand, Level = AspNetHostingPermissionLevel.Minimal)]
+-	public abstract class HttpContextBase : IServiceProvider
++	public abstract partial class HttpContextBase : IServiceProvider
+ 	{
+ 		void NotImplemented ()
+ 		{
+diff --git a/mcs/class/System.Web/System.Web/HttpContextWrapper.cs b/mcs/class/System.Web/System.Web/HttpContextWrapper.cs
+index 92d7d179..5a35916f 100644
+--- a/mcs/class/System.Web/System.Web/HttpContextWrapper.cs
++++ b/mcs/class/System.Web/System.Web/HttpContextWrapper.cs
+@@ -43,7 +43,7 @@ namespace System.Web
+         [TypeForwardedFrom ("System.Web.Abstractions, Version=3.5.0.0, Culture=Neutral, PublicKeyToken=31bf3856ad364e35")]
+ 	[AspNetHostingPermission (SecurityAction.LinkDemand, Level = AspNetHostingPermissionLevel.Minimal)]
+ 	[AspNetHostingPermission (SecurityAction.InheritanceDemand, Level = AspNetHostingPermissionLevel.Minimal)]
+-	public class HttpContextWrapper : HttpContextBase
++	public partial class HttpContextWrapper : HttpContextBase
+ 	{
+ 		HttpContext w;
+ 
+diff --git a/mcs/class/System.Web/System.Web/HttpFileCollection.cs b/mcs/class/System.Web/System.Web/HttpFileCollection.cs
+index 201e90da..19fb6b4f 100644
+--- a/mcs/class/System.Web/System.Web/HttpFileCollection.cs
++++ b/mcs/class/System.Web/System.Web/HttpFileCollection.cs
+@@ -35,7 +35,7 @@ namespace System.Web {
+ 
+ 	// CAS - no InheritanceDemand here as the class is sealed
+ 	[AspNetHostingPermission (SecurityAction.LinkDemand, Level = AspNetHostingPermissionLevel.Minimal)]
+-	public sealed class HttpFileCollection : NameObjectCollectionBase
++	public sealed partial class HttpFileCollection : NameObjectCollectionBase
+ 	{
+ 		internal HttpFileCollection ()
+ 		{
+diff --git a/mcs/class/System.Web/System.Web/HttpFileCollectionWrapper.cs b/mcs/class/System.Web/System.Web/HttpFileCollectionWrapper.cs
+index 4c7c919d..3debacf5 100644
+--- a/mcs/class/System.Web/System.Web/HttpFileCollectionWrapper.cs
++++ b/mcs/class/System.Web/System.Web/HttpFileCollectionWrapper.cs
+@@ -43,7 +43,7 @@ namespace System.Web
+         [TypeForwardedFrom ("System.Web.Abstractions, Version=3.5.0.0, Culture=Neutral, PublicKeyToken=31bf3856ad364e35")]
+ 	[AspNetHostingPermission (SecurityAction.InheritanceDemand, Level = AspNetHostingPermissionLevel.Minimal)]
+ 	[AspNetHostingPermission (SecurityAction.LinkDemand, Level = AspNetHostingPermissionLevel.Minimal)]
+-	public class HttpFileCollectionWrapper : HttpFileCollectionBase
++	public partial class HttpFileCollectionWrapper : HttpFileCollectionBase
+ 	{
+ 		HttpFileCollection w;
+ 
+diff --git a/mcs/class/System.Web/System.Web/HttpRequest.cs b/mcs/class/System.Web/System.Web/HttpRequest.cs
+index 98c1238a..1f7b0558 100755
+--- a/mcs/class/System.Web/System.Web/HttpRequest.cs
++++ b/mcs/class/System.Web/System.Web/HttpRequest.cs
+@@ -198,6 +198,20 @@ internal HttpRequest (HttpWorkerRequest worker_request, HttpContext context)
+ 		{
+ 			this.worker_request = worker_request;
+ 			this.context = context;
++			AddressValues.TakeOut (worker_request.GetUriPath (), out address_values);
++		}
++
++		// The values between the application's root and the page in the address of this request, or null
++		readonly string address_values;
++
++		internal string ValuesInAddress {
++			get { return address_values; }
++		}
++
++		string WithoutValues (string address)
++		{
++			string values;
++			return address_values == null ? address : AddressValues.TakeOut (address, out values);
+ 		}
+ 		
+ 		internal UriBuilder UrlComponents {
+@@ -210,7 +224,7 @@ internal HttpRequest (HttpWorkerRequest worker_request, HttpContext context)
+ 					else
+ 						query = worker_request.GetQueryString();
+ 					
+-					BuildUrlComponents (ApplyUrlMapping (worker_request.GetUriPath ()), query);
++					BuildUrlComponents (ApplyUrlMapping (WithoutValues (worker_request.GetUriPath ())), query);
+ 				}
+ 				return url_components;
+ 			}
+@@ -492,7 +506,7 @@ static internal string GetParameter (string header, string attr)
+ 					return "/"; // required for 2.0
+ 
+ 				if (file_path == null)
+-					file_path = UrlUtils.Canonic (ApplyUrlMapping (worker_request.GetFilePath ()));
++					file_path = UrlUtils.Canonic (ApplyUrlMapping (WithoutValues (worker_request.GetFilePath ())));
+ 
+ 				return file_path;
+ 			}
+@@ -504,7 +518,7 @@ static internal string GetParameter (string header, string attr)
+ 					if (worker_request == null)
+ 						return "/";
+ 					
+-					return UrlUtils.Canonic (ApplyUrlMapping (worker_request.GetFilePath ()));
++					return UrlUtils.Canonic (ApplyUrlMapping (WithoutValues (worker_request.GetFilePath ())));
+ 				}
+ 				
+ 				return client_file_path;
+@@ -1206,7 +1220,7 @@ public override void Write (byte [] buffer, int offset, int count)
+ 						// recursion in some scenarios
+ 						original_path = UrlComponents.Path;
+ 					else
+-						original_path = ApplyUrlMapping (worker_request.GetUriPath ());
++						original_path = ApplyUrlMapping (WithoutValues (worker_request.GetUriPath ()));
+ 				}
+ 
+ 				return original_path;
+@@ -1350,7 +1364,7 @@ public override void Write (byte [] buffer, int offset, int count)
+ 			get {
+ 				if (raw_url_unvalidated == null) {
+ 					if (worker_request != null)
+-						raw_url_unvalidated = worker_request.GetRawUrl ();
++						raw_url_unvalidated = WithoutValues (worker_request.GetRawUrl ());
+ 					else
+ 						raw_url_unvalidated = UrlComponents.Path + UrlComponents.Query;
+ 					
+@@ -1412,7 +1426,7 @@ public override void Write (byte [] buffer, int offset, int count)
+ 
+ 		public CancellationToken TimedOutToken {
+ 			get {
+-				throw new NotImplementedException ();
++				return CancellationToken.None;
+ 			}
+ 		}
+ 
+@@ -1848,7 +1862,7 @@ static void ValidateNameValueCollection (string name, NameValueCollection coll)
+ 		
+ 			foreach (string key in coll.Keys) {
+ 				string val = coll [key];
+-				if (val != null && val.Length > 0 && IsInvalidString (val))
++				if (val != null && val.Length > 0 && !IsOwnField (key) && IsInvalidString (val))
+ 					ThrowValidationException (name, key, val);
+ 			}
+ 		}
+@@ -1863,11 +1877,17 @@ static void ValidateNameValueCollection (string name, NameValueCollection coll,
+ 
+ 			foreach (string key in coll.Keys) {
+ 				string val = coll [key];
+-				if (val != null && val.Length > 0 && !validator.IsValidRequestString (context, val, source, key, out validationFailureIndex))
++				if (val != null && val.Length > 0 && !IsOwnField (key) && !validator.IsValidRequestString (context, val, source, key, out validationFailureIndex))
+ 					ThrowValidationException (name, key, val);
+ 			}
+ 		}
+ 
++		// __VIEWSTATE, __CALLBACKPARAM and so on: written by the page itself, not by a visitor
++		static bool IsOwnField (string key)
++		{
++			return key != null && key.StartsWith ("__", StringComparison.Ordinal);
++		}
++
+ 		[AspNetHostingPermission (SecurityAction.Demand, Level = AspNetHostingPermissionLevel.High)]
+ 		public void InsertEntityBody ()
+ 		{
+diff --git a/mcs/class/System.Web/System.Web/HttpRequestWrapper.cs b/mcs/class/System.Web/System.Web/HttpRequestWrapper.cs
+index f39cc2c4..4421b06f 100644
+--- a/mcs/class/System.Web/System.Web/HttpRequestWrapper.cs
++++ b/mcs/class/System.Web/System.Web/HttpRequestWrapper.cs
+@@ -49,7 +49,7 @@ namespace System.Web
+         [TypeForwardedFrom ("System.Web.Abstractions, Version=3.5.0.0, Culture=Neutral, PublicKeyToken=31bf3856ad364e35")]
+ 	[AspNetHostingPermission (SecurityAction.InheritanceDemand, Level = AspNetHostingPermissionLevel.Minimal)]
+ 	[AspNetHostingPermission (SecurityAction.LinkDemand, Level = AspNetHostingPermissionLevel.Minimal)]
+-	public class HttpRequestWrapper : HttpRequestBase
++	public partial class HttpRequestWrapper : HttpRequestBase
+ 	{
+ 		HttpRequest w;
+ 
+diff --git a/mcs/class/System.Web/System.Web/HttpResponse.cs b/mcs/class/System.Web/System.Web/HttpResponse.cs
+index dcd5860e..e29be6e8 100644
+--- a/mcs/class/System.Web/System.Web/HttpResponse.cs
++++ b/mcs/class/System.Web/System.Web/HttpResponse.cs
+@@ -554,6 +554,9 @@ public string ApplyAppPathModifier (string virtualPath)
+ 				virtualPath = UrlUtils.Canonic (virtualPath);
+ 			}
+ 
++			if (context.Request.ValuesInAddress != null)
++				return AddressValues.PutIn (virtualPath, context.Request.ValuesInAddress);
++
+ 			bool cookieless = false;
+ 			SessionStateSection config = WebConfigurationManager.GetWebApplicationSection ("system.web/sessionState") as SessionStateSection;
+ 			cookieless = SessionStateModule.IsCookieLess (context, config);
+@@ -623,6 +626,14 @@ public void Close ()
+ 			closed = true;
+ 		}
+ 
++		// The connection has a new owner. Nothing may be sent or closed here any more.
++		internal void ConnectionTaken ()
++		{
++			headers_sent = true;
++			closed = true;
++			completed = true;
++		}
++
+ 		public void DisableKernelCache ()
+ 		{
+ 			// does nothing in Mono
+@@ -705,7 +716,7 @@ void AddHeadersNoCache (NameValueCollection write_headers, bool final_flush)
+ 			//
+ 			if (cache_policy != null)
+ 				cache_policy.SetHeaders (this, headers);
+-			else
++			else if (headers == null || headers ["Cache-Control"] == null)
+ 				write_headers.Add ("Cache-Control", CacheControl);
+ 			
+ 			//
+@@ -714,9 +725,10 @@ void AddHeadersNoCache (NameValueCollection write_headers, bool final_flush)
+ 			if (content_type != null){
+ 				string header = content_type;
+ 
+-				if (charset_set || header == "text/plain" || header == "text/html") {
+-					if (header.IndexOf ("charset=") == -1 && !string.IsNullOrEmpty (charset)) {
+-						header += "; charset=" + charset;
++				HttpWriter http_writer = writer as HttpWriter;
++				if (charset_set || (http_writer != null && http_writer.WroteText)) {
++					if (header.IndexOf ("charset=") == -1 && !string.IsNullOrEmpty (Charset)) {
++						header += "; charset=" + Charset;
+ 					}
+ 				}
+ 				
+@@ -730,6 +742,35 @@ void AddHeadersNoCache (NameValueCollection write_headers, bool final_flush)
+ 			}
+ 		}
+ 
++		// Some programs put these into the collection themselves instead of using AppendHeader or the properties. Next to our own
++		// they would be sent twice.
++		void AdoptHeaders ()
++		{
++			if (headers == null)
++				return;
++
++			string value = headers ["Content-Length"];
++			if (value != null) {
++				long length;
++				headers.Remove ("Content-Length");
++				if (Int64.TryParse (value.Split (',') [0].Trim (), out length) && length >= 0) {
++					content_length = length;
++					use_chunked = false;
++				}
++			}
++			value = headers ["Content-Type"];
++			if (value != null) {
++				headers.Remove ("Content-Type");
++				content_type = value;
++			}
++			value = headers ["Transfer-Encoding"];
++			if (value != null) {
++				headers.Remove ("Transfer-Encoding");
++				transfer_encoding = value;
++				use_chunked = false;
++			}
++		}
++
+ 		internal void WriteHeaders (bool final_flush)
+ 		{
+ 			if (headers_sent)
+@@ -739,6 +780,7 @@ internal void WriteHeaders (bool final_flush)
+ 			// Flush
+ 			//
+ 			if (context != null) {
++				RequestSubscription.Fire (ref on_sending_headers, context);
+ 				HttpApplication app_instance = context.ApplicationInstance;
+ 				if (app_instance != null)
+ 					app_instance.TriggerPreSendRequestHeaders ();
+@@ -755,6 +797,7 @@ internal void WriteHeaders (bool final_flush)
+ 			if (cached_headers != null)
+ 				write_headers = cached_headers;
+ 			else {
++				AdoptHeaders ();
+ 				write_headers = Headers;
+ 				AddHeadersNoCache (write_headers, final_flush);
+ 			}
+diff --git a/mcs/class/System.Web/System.Web/HttpResponseStream.cs b/mcs/class/System.Web/System.Web/HttpResponseStream.cs
+index b180d341..0890f8eb 100644
+--- a/mcs/class/System.Web/System.Web/HttpResponseStream.cs
++++ b/mcs/class/System.Web/System.Web/HttpResponseStream.cs
+@@ -455,10 +455,14 @@ public override void Write (byte [] buffer, int offset, int count)
+ 				throw new ArgumentNullException ("buffer");
+ 
+ 			int max_count = buffer.Length - offset;
+-			if (offset < 0 || max_count <= 0)
++			if (offset < 0 || max_count < 0)
+ 				throw new ArgumentOutOfRangeException ("offset");
+ 			if (count < 0)
+ 				throw new ArgumentOutOfRangeException ("count");
++			if (count == 0)
++				return;	// an empty answer is written as an empty array
++			if (max_count == 0)
++				throw new ArgumentOutOfRangeException ("offset");
+ 			if (count > max_count)
+ 				count = max_count;
+ 
+diff --git a/mcs/class/System.Web/System.Web/HttpResponseWrapper.cs b/mcs/class/System.Web/System.Web/HttpResponseWrapper.cs
+index 89c3e12f..4df3593d 100644
+--- a/mcs/class/System.Web/System.Web/HttpResponseWrapper.cs
++++ b/mcs/class/System.Web/System.Web/HttpResponseWrapper.cs
+@@ -46,7 +46,7 @@ namespace System.Web
+         [TypeForwardedFrom ("System.Web.Abstractions, Version=3.5.0.0, Culture=Neutral, PublicKeyToken=31bf3856ad364e35")]
+ 	[AspNetHostingPermission (SecurityAction.InheritanceDemand, Level = AspNetHostingPermissionLevel.Minimal)]
+ 	[AspNetHostingPermission (SecurityAction.LinkDemand, Level = AspNetHostingPermissionLevel.Minimal)]
+-	public class HttpResponseWrapper : HttpResponseBase
++	public partial class HttpResponseWrapper : HttpResponseBase
+ 	{
+ 		HttpResponse w;
+ 
+diff --git a/mcs/class/System.Web/System.Web/HttpRuntime.cs b/mcs/class/System.Web/System.Web/HttpRuntime.cs
+index d2822357..8dca7694 100644
+--- a/mcs/class/System.Web/System.Web/HttpRuntime.cs
++++ b/mcs/class/System.Web/System.Web/HttpRuntime.cs
+@@ -53,7 +53,7 @@ namespace System.Web
+ {	
+ 	// CAS - no InheritanceDemand here as the class is sealed
+ 	[AspNetHostingPermission (SecurityAction.LinkDemand, Level = AspNetHostingPermissionLevel.Minimal)]
+-	public sealed class HttpRuntime
++	public sealed partial class HttpRuntime
+ 	{
+ 		static bool domainUnloading;
+ 		static SplitOrderedList <string, string> registeredAssemblies;
+@@ -516,6 +516,7 @@ public static void UnloadAppDomain ()
+ 			// TODO: call ReleaseResources
+ 			//
+ 			domainUnloading = true;
++			NoteShutdown ();
+ 			HttpApplicationFactory.DisableWatchers ();
+ 			ThreadPool.QueueUserWorkItem (delegate {
+ 				try {
+diff --git a/mcs/class/System.Web/System.Web/HttpWorkerRequest.cs b/mcs/class/System.Web/System.Web/HttpWorkerRequest.cs
+index 0c913504..5568581d 100755
+--- a/mcs/class/System.Web/System.Web/HttpWorkerRequest.cs
++++ b/mcs/class/System.Web/System.Web/HttpWorkerRequest.cs
+@@ -330,6 +330,18 @@ public virtual void SetEndOfSendNotification (HttpWorkerRequest.EndOfSendNotific
+ 		{
+ 		}
+ 
++		// Can this server give away the connection a request came over? For protocols that go on after the request, like web sockets.
++		public virtual bool CanTakeConnection {
++			get { return false; }
++		}
++
++		// Sends head as it is and gives the connection away. Nothing else is sent for this request then; EndOfRequest is
++		// called when the connection is no longer needed. null: not possible.
++		public virtual System.IO.Stream TakeConnection (byte [] head)
++		{
++			return null;
++		}
++
+ #region Abstract methods
+ 		public abstract void EndOfRequest ();
+ 		public abstract void FlushResponse (bool finalFlush);
+diff --git a/mcs/class/System.Web/System.Web/HttpWriter.cs b/mcs/class/System.Web/System.Web/HttpWriter.cs
+index de5d13ab..0307c55f 100644
+--- a/mcs/class/System.Web/System.Web/HttpWriter.cs
++++ b/mcs/class/System.Web/System.Web/HttpWriter.cs
+@@ -49,6 +49,9 @@ public sealed class HttpWriter : TextWriter
+ 		HttpResponse response;
+ 		Encoding encoding;
+ 
++		// Text went through the encoding, so the browser must be told which one
++		internal bool WroteText;
++
+ 		[ThreadStatic]
+ 		static byte [] _bytebuffer;
+ 		static readonly uint byteBufferSize;
+@@ -143,6 +146,7 @@ public override void Write (char [] buffer, int index, int count)
+ 		{
+ 			if (buffer == null || index < 0 || count < 0 || (buffer.Length - index) < count)
+ 				throw new ArgumentOutOfRangeException ();
++			WroteText = true;
+ 			int length = encoding.GetMaxByteCount (count);
+ 			byte [] bytebuffer = GetByteBuffer (length);
+ 			int realLength = encoding.GetBytes (buffer, index, count, bytebuffer, 0);
+@@ -167,6 +171,7 @@ public void WriteString (string s, int index, int count)
+ 
+ 			if (index < 0 || count < 0 || ((index + count > s.Length)))
+ 				throw new ArgumentOutOfRangeException ();
++			WroteText = true;
+ 			int length = encoding.GetMaxByteCount (count);
+ 			byte [] bytebuffer = GetByteBuffer (length);
+ 			int realLength = encoding.GetBytes (s, index, count, bytebuffer, 0);
+@@ -179,6 +184,7 @@ public void WriteString (string s, int index, int count)
+ 
+ 		internal void WriteUTF8Ptr (IntPtr ptr, int length)
+ 		{
++			WroteText = true;
+ 			output_stream.WritePtr (ptr, length);
+ 		}
+ 
+diff --git a/mcs/class/System.Web/System.Web/RequestSubscription.cs b/mcs/class/System.Web/System.Web/RequestSubscription.cs
+new file mode 100644
+index 00000000..18ffaaf7
+--- /dev/null
++++ b/mcs/class/System.Web/System.Web/RequestSubscription.cs
+@@ -0,0 +1,72 @@
++//
++// RequestSubscription: the per-request callbacks of .NET 4.5, HttpResponse.AddOnSendingHeaders and HttpContext.AddOnRequestCompleted.
++//
++using System.Collections.Generic;
++
++namespace System.Web
++{
++	sealed class RequestSubscription : ISubscriptionToken
++	{
++		Action<HttpContext> callback;
++
++		public bool IsActive {
++			get { return callback != null; }
++		}
++
++		public void Unsubscribe ()
++		{
++			callback = null;
++		}
++
++		internal static ISubscriptionToken Add (ref List<RequestSubscription> list, Action<HttpContext> callback)
++		{
++			if (callback == null)
++				throw new ArgumentNullException ("callback");
++			if (list == null)
++				list = new List<RequestSubscription> ();
++			var s = new RequestSubscription { callback = callback };
++			list.Add (s);
++			return s;
++		}
++
++		internal static void Fire (ref List<RequestSubscription> list, HttpContext context)
++		{
++			// A callback may ask for another one
++			while (list != null) {
++				List<RequestSubscription> now = list;
++				list = null;
++				foreach (RequestSubscription s in now) {
++					Action<HttpContext> f = s.callback;
++					s.callback = null;
++					if (f != null)
++						f (context);
++				}
++			}
++		}
++	}
++
++	partial class HttpResponse
++	{
++		List<RequestSubscription> on_sending_headers;
++
++		public ISubscriptionToken AddOnSendingHeaders (Action<HttpContext> callback)
++		{
++			return RequestSubscription.Add (ref on_sending_headers, callback);
++		}
++	}
++
++	partial class HttpContext
++	{
++		List<RequestSubscription> on_completed;
++
++		public ISubscriptionToken AddOnRequestCompleted (Action<HttpContext> callback)
++		{
++			return RequestSubscription.Add (ref on_completed, callback);
++		}
++
++		internal void FireRequestCompleted ()
++		{
++			RequestSubscription.Fire (ref on_completed, this);
++		}
++	}
++}
+diff --git a/mcs/class/System.Web/System.Web/RequestThreadContext.cs b/mcs/class/System.Web/System.Web/RequestThreadContext.cs
+new file mode 100644
+index 00000000..1f02ca1e
+--- /dev/null
++++ b/mcs/class/System.Web/System.Web/RequestThreadContext.cs
+@@ -0,0 +1,90 @@
++//
++// RequestThreadContext: keeps a web request together while its work moves between threads.
++//
++// The .NET Framework makes sure that code continuing after "await", or after a module's background step, still finds
++// HttpContext.Current, the user and the culture of its request, and that only one piece of a request runs at a time.
++//
++using System.Globalization;
++using System.Security.Principal;
++using System.Threading;
++
++namespace System.Web
++{
++	sealed class RequestThreadContext : SynchronizationContext
++	{
++		readonly HttpContext context;
++		CultureInfo culture, ui_culture;
++
++		// Held by the thread that works on the request. Monitor.Wait on it lets the request's other pieces run meanwhile.
++		internal readonly object Gate = new object ();
++
++		internal RequestThreadContext (HttpContext context)
++		{
++			this.context = context;
++			culture = Thread.CurrentThread.CurrentCulture;
++			ui_culture = Thread.CurrentThread.CurrentUICulture;
++		}
++
++		internal sealed class Visit : IDisposable
++		{
++			internal RequestThreadContext Owner;
++			internal HttpContext Context;
++			internal SynchronizationContext Sync;
++			internal IPrincipal Principal;
++			internal CultureInfo Culture, UICulture;
++
++			public void Dispose ()
++			{
++				Thread th = Thread.CurrentThread;
++				Owner.culture = th.CurrentCulture;	// a change of language counts for the rest of the request
++				Owner.ui_culture = th.CurrentUICulture;
++				th.CurrentCulture = Culture;
++				th.CurrentUICulture = UICulture;
++				Thread.CurrentPrincipal = Principal;
++				SynchronizationContext.SetSynchronizationContext (Sync);
++				HttpContext.Current = Context;
++				Monitor.Exit (Owner.Gate);
++			}
++		}
++
++		// Makes this thread work on the request until the result is disposed
++		internal Visit Enter ()
++		{
++			Monitor.Enter (Gate);
++			Thread th = Thread.CurrentThread;
++			var v = new Visit {
++				Owner = this, Context = HttpContext.Current, Sync = SynchronizationContext.Current,
++				Principal = Thread.CurrentPrincipal, Culture = th.CurrentCulture, UICulture = th.CurrentUICulture
++			};
++			HttpContext.Current = context;
++			SynchronizationContext.SetSynchronizationContext (this);
++			if (context.User != null)
++				Thread.CurrentPrincipal = context.User;
++			th.CurrentCulture = culture;
++			th.CurrentUICulture = ui_culture;
++			return v;
++		}
++
++		public override void Post (SendOrPostCallback d, object state)
++		{
++			ThreadPool.QueueUserWorkItem (_ => {
++				try {
++					Send (d, state);
++				} catch (Exception e) {
++					Console.Error.WriteLine ("Error in a background step of a request: " + e);
++				}
++			});
++		}
++
++		public override void Send (SendOrPostCallback d, object state)
++		{
++			using (Enter ())
++				d (state);
++		}
++
++		public override SynchronizationContext CreateCopy ()
++		{
++			return this;
++		}
++	}
++}
+diff --git a/mcs/class/System.Web/System.Web/WebSocketSupport.cs b/mcs/class/System.Web/System.Web/WebSocketSupport.cs
+new file mode 100644
+index 00000000..2671ddbd
+--- /dev/null
++++ b/mcs/class/System.Web/System.Web/WebSocketSupport.cs
+@@ -0,0 +1,305 @@
++//
++// Web sockets: a request that turns into a line both sides can talk on for as long as they like.
++//
++// The application answers such a request with HttpContext.AcceptWebSocketRequest. When all modules are done with the request, the
++// web server sends the agreed answer and gives its connection away (HttpWorkerRequest.TakeConnection); the application's work
++// goes on with a WebSocket on top of it. The protocol itself is Mono's own, WebSocket.CreateFromStream.
++//
++using System.Collections;
++using System.Collections.Generic;
++using System.Collections.Specialized;
++using System.IO;
++using System.Net;
++using System.Net.WebSockets;
++using System.Security.Cryptography;
++using System.Security.Principal;
++using System.Text;
++using System.Threading;
++using System.Threading.Tasks;
++using System.Web.Caching;
++using System.Web.WebSockets;
++
++namespace System.Web.WebSockets
++{
++	public abstract class AspNetWebSocketContext : WebSocketContext
++	{
++		static int count;
++
++		protected AspNetWebSocketContext ()
++		{
++		}
++
++		public static int ConnectionCount { get { return count; } }
++		internal static void Count (int change) { Interlocked.Add (ref count, change); }
++
++		public virtual string AnonymousID { get { throw new NotImplementedException (); } }
++		public virtual HttpApplicationStateBase Application { get { throw new NotImplementedException (); } }
++		public virtual string ApplicationPath { get { throw new NotImplementedException (); } }
++		public virtual Cache Cache { get { throw new NotImplementedException (); } }
++		public virtual HttpClientCertificate ClientCertificate { get { throw new NotImplementedException (); } }
++		public override CookieCollection CookieCollection { get { throw new NotImplementedException (); } }
++		public virtual HttpCookieCollection Cookies { get { throw new NotImplementedException (); } }
++		public virtual string FilePath { get { throw new NotImplementedException (); } }
++		public override NameValueCollection Headers { get { throw new NotImplementedException (); } }
++		public override bool IsAuthenticated { get { throw new NotImplementedException (); } }
++		public virtual bool IsClientConnected { get { throw new NotImplementedException (); } }
++		public virtual bool IsDebuggingEnabled { get { throw new NotImplementedException (); } }
++		public override bool IsLocal { get { throw new NotImplementedException (); } }
++		public override bool IsSecureConnection { get { throw new NotImplementedException (); } }
++		public virtual IDictionary Items { get { throw new NotImplementedException (); } }
++		public virtual WindowsIdentity LogonUserIdentity { get { throw new NotImplementedException (); } }
++		public override string Origin { get { throw new NotImplementedException (); } }
++		public virtual string Path { get { throw new NotImplementedException (); } }
++		public virtual string PathInfo { get { throw new NotImplementedException (); } }
++		public virtual NameValueCollection QueryString { get { throw new NotImplementedException (); } }
++		public virtual string RawUrl { get { throw new NotImplementedException (); } }
++		public override Uri RequestUri { get { throw new NotImplementedException (); } }
++		public override string SecWebSocketKey { get { throw new NotImplementedException (); } }
++		public override IEnumerable<string> SecWebSocketProtocols { get { throw new NotImplementedException (); } }
++		public override string SecWebSocketVersion { get { throw new NotImplementedException (); } }
++		public virtual HttpServerUtilityBase Server { get { throw new NotImplementedException (); } }
++		public virtual NameValueCollection ServerVariables { get { throw new NotImplementedException (); } }
++		public virtual DateTime Timestamp { get { throw new NotImplementedException (); } }
++		public virtual Uri UrlReferrer { get { throw new NotImplementedException (); } }
++		public override IPrincipal User { get { throw new NotImplementedException (); } }
++		public virtual string UserAgent { get { throw new NotImplementedException (); } }
++		public virtual string UserHostAddress { get { throw new NotImplementedException (); } }
++		public virtual string UserHostName { get { throw new NotImplementedException (); } }
++		public virtual string [] UserLanguages { get { throw new NotImplementedException (); } }
++		public override WebSocket WebSocket { get { throw new NotImplementedException (); } }
++	}
++
++	// The context of the request a line began with
++	sealed class RequestWebSocketContext : AspNetWebSocketContext
++	{
++		readonly HttpContextBase context;
++		readonly HttpRequestBase request;
++		readonly WebSocket socket;
++
++		internal RequestWebSocketContext (HttpContext context, WebSocket socket)
++		{
++			this.context = new HttpContextWrapper (context);
++			this.request = this.context.Request;
++			this.socket = socket;
++		}
++
++		public override string AnonymousID { get { return request.AnonymousID; } }
++		public override HttpApplicationStateBase Application { get { return context.Application; } }
++		public override string ApplicationPath { get { return request.ApplicationPath; } }
++		public override Cache Cache { get { return context.Cache; } }
++		public override HttpClientCertificate ClientCertificate { get { return request.ClientCertificate; } }
++		public override CookieCollection CookieCollection {
++			get {
++				var all = new CookieCollection ();
++				HttpCookieCollection cookies = request.Cookies;
++				for (int i = 0; i < cookies.Count; i++) {
++					try {
++						all.Add (new Cookie (cookies [i].Name, cookies [i].Value));
++					} catch (CookieException) {
++						// a name or value this class doesn't take
++					}
++				}
++				return all;
++			}
++		}
++		public override HttpCookieCollection Cookies { get { return request.Cookies; } }
++		public override string FilePath { get { return request.FilePath; } }
++		public override NameValueCollection Headers { get { return request.Headers; } }
++		public override bool IsAuthenticated { get { return request.IsAuthenticated; } }
++		public override bool IsClientConnected { get { return socket.State == WebSocketState.Open || socket.State == WebSocketState.CloseSent || socket.State == WebSocketState.CloseReceived; } }
++		public override bool IsDebuggingEnabled { get { return context.IsDebuggingEnabled; } }
++		public override bool IsLocal { get { return request.IsLocal; } }
++		public override bool IsSecureConnection { get { return request.IsSecureConnection; } }
++		public override IDictionary Items { get { return context.Items; } }
++		public override WindowsIdentity LogonUserIdentity { get { return request.LogonUserIdentity; } }
++		public override string Origin { get { return request.Headers ["Origin"]; } }
++		public override string Path { get { return request.Path; } }
++		public override string PathInfo { get { return request.PathInfo; } }
++		public override NameValueCollection QueryString { get { return request.QueryString; } }
++		public override string RawUrl { get { return request.RawUrl; } }
++		public override Uri RequestUri { get { return request.Url; } }
++		public override string SecWebSocketKey { get { return request.Headers ["Sec-WebSocket-Key"]; } }
++		public override IEnumerable<string> SecWebSocketProtocols { get { return context.WebSocketRequestedProtocols; } }
++		public override string SecWebSocketVersion { get { return request.Headers ["Sec-WebSocket-Version"]; } }
++		public override HttpServerUtilityBase Server { get { return context.Server; } }
++		public override NameValueCollection ServerVariables { get { return request.ServerVariables; } }
++		public override DateTime Timestamp { get { return context.Timestamp; } }
++		public override Uri UrlReferrer { get { return request.UrlReferrer; } }
++		public override IPrincipal User { get { return context.User; } }
++		public override string UserAgent { get { return request.UserAgent; } }
++		public override string UserHostAddress { get { return request.UserHostAddress; } }
++		public override string UserHostName { get { return request.UserHostName; } }
++		public override string [] UserLanguages { get { return request.UserLanguages; } }
++		public override WebSocket WebSocket { get { return socket; } }
++	}
++}
++
++namespace System.Web
++{
++	partial class HttpContextBase
++	{
++		public virtual bool IsWebSocketRequest { get { throw new NotImplementedException (); } }
++		public virtual bool IsWebSocketRequestUpgrading { get { throw new NotImplementedException (); } }
++		public virtual string WebSocketNegotiatedProtocol { get { throw new NotImplementedException (); } }
++		public virtual IList<string> WebSocketRequestedProtocols { get { throw new NotImplementedException (); } }
++
++		public virtual void AcceptWebSocketRequest (Func<AspNetWebSocketContext, Task> userFunc)
++		{
++			throw new NotImplementedException ();
++		}
++
++		public virtual void AcceptWebSocketRequest (Func<AspNetWebSocketContext, Task> userFunc, AspNetWebSocketOptions options)
++		{
++			throw new NotImplementedException ();
++		}
++	}
++
++	partial class HttpContextWrapper
++	{
++		public override bool IsWebSocketRequest { get { return w.IsWebSocketRequest; } }
++		public override bool IsWebSocketRequestUpgrading { get { return w.IsWebSocketRequestUpgrading; } }
++		public override string WebSocketNegotiatedProtocol { get { return w.WebSocketNegotiatedProtocol; } }
++		public override IList<string> WebSocketRequestedProtocols { get { return w.WebSocketRequestedProtocols; } }
++
++		public override void AcceptWebSocketRequest (Func<AspNetWebSocketContext, Task> userFunc)
++		{
++			w.AcceptWebSocketRequest (userFunc);
++		}
++
++		public override void AcceptWebSocketRequest (Func<AspNetWebSocketContext, Task> userFunc, AspNetWebSocketOptions options)
++		{
++			w.AcceptWebSocketRequest (userFunc, options);
++		}
++	}
++
++	partial class HttpContext
++	{
++		Func<AspNetWebSocketContext, Task> socket_work;
++		string socket_protocol;
++
++		static bool Names (string header, string word)
++		{
++			if (header == null)
++				return false;
++			foreach (string part in header.Split (','))
++				if (String.Equals (part.Trim (), word, StringComparison.OrdinalIgnoreCase))
++					return true;
++			return false;
++		}
++
++		public bool IsWebSocketRequest {
++			get {
++				HttpWorkerRequest wr = WorkerRequest;
++				if (wr == null || !Names (wr.GetKnownRequestHeader (HttpWorkerRequest.HeaderUpgrade), "websocket") || !wr.CanTakeConnection)
++					return false;
++				return Names (wr.GetKnownRequestHeader (HttpWorkerRequest.HeaderConnection), "upgrade") && wr.GetHttpVerbName () == "GET" &&
++					wr.GetUnknownRequestHeader ("Sec-WebSocket-Version") == "13" && !String.IsNullOrEmpty (wr.GetUnknownRequestHeader ("Sec-WebSocket-Key"));
++			}
++		}
++
++		public bool IsWebSocketRequestUpgrading {
++			get { return socket_work != null; }
++		}
++
++		public string WebSocketNegotiatedProtocol {
++			get { return socket_protocol; }
++		}
++
++		public IList<string> WebSocketRequestedProtocols {
++			get {
++				if (!IsWebSocketRequest)
++					return null;
++				var all = new List<string> ();
++				foreach (string part in (WorkerRequest.GetUnknownRequestHeader ("Sec-WebSocket-Protocol") ?? String.Empty).Split (','))
++					if (part.Trim ().Length > 0)
++						all.Add (part.Trim ());
++				return all.AsReadOnly ();
++			}
++		}
++
++		public void AcceptWebSocketRequest (Func<AspNetWebSocketContext, Task> userFunc)
++		{
++			AcceptWebSocketRequest (userFunc, null);
++		}
++
++		public void AcceptWebSocketRequest (Func<AspNetWebSocketContext, Task> userFunc, AspNetWebSocketOptions options)
++		{
++			if (userFunc == null)
++				throw new ArgumentNullException ("userFunc");
++			if (socket_work != null)
++				throw new InvalidOperationException ("AcceptWebSocketRequest can be called only once for a request.");
++			if (!IsWebSocketRequest)
++				throw new InvalidOperationException ("This request is not a web socket request.");
++
++			string protocol = options == null ? null : options.SubProtocol;
++			if (protocol != null && !WebSocketRequestedProtocols.Contains (protocol))
++				throw new ArgumentException ("The client did not ask for the protocol '" + protocol + "'.", "options");
++			if (options != null && options.RequireSameOrigin) {
++				Uri from;
++				if (!Uri.TryCreate (Request.Headers ["Origin"], UriKind.Absolute, out from) || !String.Equals (from.Authority, Request.Headers ["Host"], StringComparison.OrdinalIgnoreCase))
++					throw new HttpException (403, "Web sockets are accepted from this site's own pages only.");
++			}
++
++			Response.StatusCode = 101;
++			socket_protocol = protocol;
++			socket_work = userFunc;
++		}
++
++		// All modules are done with the request. Takes the connection over and starts the application's work with it; ended is
++		// called when that is over. False: nothing was started, the request ends as usual.
++		internal bool GoOnAsWebSocket (Action ended)
++		{
++			if (socket_work == null || Error != null)
++				return false;
++
++			var head = new StringBuilder ("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n");
++			using (var sha = SHA1.Create ())
++				head.Append ("Sec-WebSocket-Accept: ").Append (Convert.ToBase64String (sha.ComputeHash (Encoding.ASCII.GetBytes (
++					WorkerRequest.GetUnknownRequestHeader ("Sec-WebSocket-Key").Trim () + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11")))).Append ("\r\n");
++			if (socket_protocol != null)
++				head.Append ("Sec-WebSocket-Protocol: ").Append (socket_protocol).Append ("\r\n");
++			head.Append ("\r\n");
++
++			Stream stream = WorkerRequest.TakeConnection (Encoding.ASCII.GetBytes (head.ToString ()));
++			if (stream == null)
++				return false;
++
++			Response.ConnectionTaken ();
++			AspNetWebSocketContext.Count (1);
++			WebSocket socket = WebSocket.CreateFromStream (stream, true, socket_protocol, TimeSpan.FromSeconds (30));
++			ThreadPool.UnsafeQueueUserWorkItem (_ => {
++				Task work;
++				try {
++					using (new RequestThreadContext (this).Enter ())
++						work = socket_work (new RequestWebSocketContext (this, socket)) ?? Task.FromResult<object> (null);
++				} catch (Exception e) {
++					work = Task.FromException (e);
++				}
++				work.ContinueWith (t => EndWebSocket (t, socket, stream, ended), CancellationToken.None, TaskContinuationOptions.RunContinuationsAsynchronously, TaskScheduler.Default);
++			}, null);
++			return true;
++		}
++
++		static void EndWebSocket (Task work, WebSocket socket, Stream stream, Action ended)
++		{
++			try {
++				// a visitor who closes the browser is no error
++				Exception error = work.IsFaulted ? work.Exception.GetBaseException () : null;
++				if (error != null && !(error is WebSocketException || error is IOException || error is System.Net.Sockets.SocketException) && Environment.GetEnvironmentVariable ("MONO_ASPNET_LOG_ERRORS") != null)
++					Console.Error.WriteLine ("a web socket ended with an error: " + error);
++				if (socket.State == WebSocketState.Open || socket.State == WebSocketState.CloseReceived)
++					socket.CloseOutputAsync (work.IsFaulted ? WebSocketCloseStatus.InternalServerError : WebSocketCloseStatus.NormalClosure, String.Empty, CancellationToken.None).Wait (2000);
++			} catch (Exception) {
++				// the other side is gone already
++			} finally {
++				AspNetWebSocketContext.Count (-1);
++				try {
++					socket.Dispose ();
++					stream.Dispose ();
++				} finally {
++					ended ();
++				}
++			}
++		}
++	}
++}
+diff --git a/mcs/class/System.Web/System.Web/WrapperAdditions.cs b/mcs/class/System.Web/System.Web/WrapperAdditions.cs
+new file mode 100644
+index 00000000..e8690e7f
+--- /dev/null
++++ b/mcs/class/System.Web/System.Web/WrapperAdditions.cs
+@@ -0,0 +1,138 @@
++//
++// WrapperAdditions: members of .NET 4.5 and later that the Http...Wrapper classes did not pass on to the real object,
++// and the simple ones the real object did not have.
++//
++using System.Collections.Generic;
++using System.Collections.Specialized;
++using System.Threading.Tasks;
++using System.Web.Routing;
++
++namespace System.Web
++{
++	partial class HttpResponse
++	{
++		public bool HeadersWritten {
++			get { return headers_sent; }
++		}
++
++		// Answers are sent in one go here, so there is nothing to gain from an asynchronous flush
++		public bool SupportsAsyncFlush {
++			get { return false; }
++		}
++
++		public bool SuppressDefaultCacheControlHeader { get; set; }
++
++		public Task FlushAsync ()
++		{
++			Flush ();
++			return Task.FromResult<object> (null);
++		}
++
++		public IAsyncResult BeginFlush (AsyncCallback callback, object state)
++		{
++			var done = new TaskCompletionSource<object> (state);
++			Flush ();
++			done.SetResult (null);
++			if (callback != null)
++				callback (done.Task);
++			return done.Task;
++		}
++
++		public void EndFlush (IAsyncResult asyncResult)
++		{
++			((Task) asyncResult).Wait ();
++		}
++
++		public void DisableUserCache ()
++		{
++		}
++
++		// HTTP/2 only; a server that does not speak it ignores the call
++		public void PushPromise (string path)
++		{
++		}
++
++		public void PushPromise (string path, string method, NameValueCollection headers)
++		{
++		}
++	}
++
++	partial class HttpResponseWrapper
++	{
++		public override bool HeadersWritten { get { return w.HeadersWritten; } }
++		public override bool SupportsAsyncFlush { get { return w.SupportsAsyncFlush; } }
++		public override bool SuppressDefaultCacheControlHeader { get { return w.SuppressDefaultCacheControlHeader; } set { w.SuppressDefaultCacheControlHeader = value; } }
++
++		public override ISubscriptionToken AddOnSendingHeaders (Action<HttpContextBase> callback)
++		{
++			if (callback == null)
++				throw new ArgumentNullException ("callback");
++			return w.AddOnSendingHeaders (c => callback (new HttpContextWrapper (c)));
++		}
++
++		public override IAsyncResult BeginFlush (AsyncCallback callback, object state) { return w.BeginFlush (callback, state); }
++		public override void EndFlush (IAsyncResult asyncResult) { w.EndFlush (asyncResult); }
++		public override Task FlushAsync () { return w.FlushAsync (); }
++		public override void DisableUserCache () { w.DisableUserCache (); }
++		public override void PushPromise (string path) { w.PushPromise (path); }
++		public override void PushPromise (string path, string method, NameValueCollection headers) { w.PushPromise (path, method, headers); }
++		public override void RedirectToRoute (object routeValues) { w.RedirectToRoute (routeValues); }
++		public override void RedirectToRoute (string routeName) { w.RedirectToRoute (routeName); }
++		public override void RedirectToRoute (RouteValueDictionary routeValues) { w.RedirectToRoute (routeValues); }
++		public override void RedirectToRoute (string routeName, object routeValues) { w.RedirectToRoute (routeName, routeValues); }
++		public override void RedirectToRoute (string routeName, RouteValueDictionary routeValues) { w.RedirectToRoute (routeName, routeValues); }
++		public override void RedirectToRoutePermanent (object routeValues) { w.RedirectToRoutePermanent (routeValues); }
++		public override void RedirectToRoutePermanent (string routeName) { w.RedirectToRoutePermanent (routeName); }
++		public override void RedirectToRoutePermanent (RouteValueDictionary routeValues) { w.RedirectToRoutePermanent (routeValues); }
++		public override void RedirectToRoutePermanent (string routeName, object routeValues) { w.RedirectToRoutePermanent (routeName, routeValues); }
++		public override void RedirectToRoutePermanent (string routeName, RouteValueDictionary routeValues) { w.RedirectToRoutePermanent (routeName, routeValues); }
++	}
++
++	partial class HttpRequestWrapper
++	{
++		public override string CurrentExecutionFilePathExtension { get { return w.CurrentExecutionFilePathExtension; } }
++		public override void InsertEntityBody () { w.InsertEntityBody (); }
++		public override void InsertEntityBody (byte [] buffer, int offset, int count) { w.InsertEntityBody (buffer, offset, count); }
++	}
++
++	partial class HttpContextBase
++	{
++		public virtual ISubscriptionToken AddOnRequestCompleted (Action<HttpContextBase> callback)
++		{
++			throw new NotImplementedException ();
++		}
++	}
++
++	partial class HttpContextWrapper
++	{
++		public override ISubscriptionToken AddOnRequestCompleted (Action<HttpContextBase> callback)
++		{
++			if (callback == null)
++				throw new ArgumentNullException ("callback");
++			return w.AddOnRequestCompleted (c => callback (new HttpContextWrapper (c)));
++		}
++	}
++
++	partial class HttpFileCollection
++	{
++		public IList<HttpPostedFile> GetMultiple (string name)
++		{
++			var files = new List<HttpPostedFile> ();
++			for (int i = 0; i < Count; i++)
++				if (String.Equals (GetKey (i), name, StringComparison.OrdinalIgnoreCase))
++					files.Add (Get (i));
++			return files.AsReadOnly ();
++		}
++	}
++
++	partial class HttpFileCollectionWrapper
++	{
++		public override IList<HttpPostedFileBase> GetMultiple (string name)
++		{
++			var files = new List<HttpPostedFileBase> ();
++			foreach (HttpPostedFile f in w.GetMultiple (name))
++				files.Add (new HttpPostedFileWrapper (f));
++			return files.AsReadOnly ();
++		}
++	}
++}

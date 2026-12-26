@@ -1,0 +1,6 @@
+using System; using System.Web; using System.Web.SessionState;
+namespace Sess {
+ // a handler that says nothing about sessions, as Acumatica's new addresses have
+ public class Plain : IHttpHandler { public bool IsReusable { get { return true; } } public void ProcessRequest(HttpContext c) { var q = c.Request.QueryString; if (c.Session == null) { c.Response.Write("no session"); return; } if (q["set"] != null) c.Session["v"] = q["set"]; if (q["early"] != null) { foreach (string n in c.ApplicationInstance.Modules) { var m = c.ApplicationInstance.Modules[n] as ISessionStateModule; if (m != null) m.ReleaseSessionState(c); } c.Response.Write("given back, session now " + (c.Session == null ? "gone" : "there")); return; } c.Response.Write("value '" + c.Session["v"] + "' readonly " + c.Session.IsReadOnly + " asked " + SessionStateUtility.IsSessionStateRequired(c) + "/" + SessionStateUtility.IsSessionStateReadOnly(c)); if (q["fail"] != null) throw new Exception("planned"); } }
+ public class Full : Plain, IRequiresSessionState { }
+ public class Wish : IHttpModule { public void Dispose() { } public void Init(HttpApplication a) { a.PostMapRequestHandler += (s, e) => { var c = ((HttpApplication)s).Context; var w = c.Request.QueryString["wish"]; if (w != null) c.SetSessionStateBehavior((SessionStateBehavior)Enum.Parse(typeof(SessionStateBehavior), w)); }; } } }

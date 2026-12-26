@@ -1,0 +1,35 @@
+name: Something breaks
+description: A page, a report or a command doesn't do what it should
+labels: ["breaks"]
+body:
+  - type: markdown
+    attributes:
+      value: "Thank you! Please leave out Acumatica's files, customers' data and license keys: everything here is public."
+  - type: input
+    id: where
+    attributes:
+      label: Which page or command?
+      placeholder: "SO301000 Sales Orders, button Prepare Invoice"
+    validations: {required: true}
+  - type: textarea
+    id: what
+    attributes:
+      label: What did you do, and what did you see?
+      placeholder: "1. New order for customer ABARTENDE ... 2. ... then the page said ..."
+    validations: {required: true}
+  - type: dropdown
+    id: windows
+    attributes:
+      label: Does the same thing work on Windows?
+      options: ["Yes, I tried it", "No, it fails there too", "I don't know"]
+    validations: {required: true}
+  - type: textarea
+    id: logs
+    attributes:
+      label: Last lines of "./windowless logs NAME"
+      render: text
+  - type: input
+    id: version
+    attributes:
+      label: Version and server
+      placeholder: "windowless 0.96, Ubuntu 24.04, 4 processors, 8 GB"

@@ -1,0 +1,20 @@
+#!/bin/bash
+# Mono's web layer calls "/usr/bin/mcs OPTIONS -- FILES" to compile pages. Its own compiler stops at C# 7.0, so those jobs
+# go to Microsoft's open-source compiler. Every other call still gets Mono's compiler.
+unset MONO_ENV_OPTIONS                               # switches for the site's program, not for the compiler
+args=(); web=
+for a in "$@"; do
+  if [ "$a" = "--" ] && [ -z "$web" ]; then web=1; continue; fi
+  case "$a" in
+    /debug+|/debug) args+=("/debug:portable") ;;
+    *) args+=("${a//\\//}") ;;                      # paths may arrive the Windows way
+  esac
+done
+[ -z "$web" ] && exec /usr/bin/mono /usr/lib/mono/4.5/mcs.exe "$@"
+# The paths are plain by now, but may still be spelled in other upper and lower case than the files: libwinfs stays on for that.
+t=$(date +%s%N)
+out=$(env -u MONO_IOMAP /usr/bin/mono /usr/lib/mono/4.5/csc.exe /nologo /nostdlib+ /r:/opt/acu-ref/mscorlib.dll "${args[@]}" 2>&1); rc=$?
+[ -n "$out" ] && printf '%s\n' "$out" >&2             # Mono reads the messages there
+[ -n "$ACU_COMPILE_LOG" ] && { for a in "${args[@]}"; do case "$a" in /out:*) o=${a##*/};; esac; done; echo "$(date +%T) $(( ($(date +%s%N)-t)/1000000 )) ms, result $rc, $o, $(printf '%s\n' "${args[@]}" | grep -c '\.cs$') files, first $(printf '%s\n' "${args[@]}" | grep '\.cs$' | head -1 | sed 's#.*/##')"; } >> "$ACU_COMPILE_LOG"
+[ $rc -ne 0 ] && [ -n "$ACU_SHIM_LOG" ] && { echo "=== compiler exit $rc"; printf '%s\n' "${args[@]}" | head -400; printf '%s\n' "$out" | head -60; } >> "$ACU_SHIM_LOG"
+exit $rc

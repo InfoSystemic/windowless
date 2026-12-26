@@ -1,0 +1,4 @@
+using System; using System.IO; class S { static void Main(string[] a) { string d = "/tmp/s/two/"; var old = new DateTime(2020, 1, 2, 3, 4, 5, DateTimeKind.Utc);
+ File.WriteAllText(d + "rewrite.txt", "new"); File.AppendAllText(d + "append.txt", " and more"); using (var f = new FileStream(d + "middle.txt", FileMode.Open, FileAccess.ReadWrite)) { f.Position = 2; f.WriteByte((byte)'X'); }
+ File.SetLastWriteTimeUtc(d + "time.txt", old); File.Copy(d + "source.txt", d + "copyover.txt", true); File.Delete(d + "delete.txt"); File.Move(d + "source.txt", d + "moved.txt"); using (var f = new FileStream(d + "shorter.txt", FileMode.Open, FileAccess.Write)) f.SetLength(3);
+ using (var f = File.OpenRead(d + "read.txt")) f.ReadByte(); File.WriteAllText(d + "UPPER.TXT", "new"); File.SetAttributes(d + "attributes.txt", FileAttributes.ReadOnly); File.WriteAllText(d + "fresh.txt", "fresh"); Console.WriteLine("done"); } }

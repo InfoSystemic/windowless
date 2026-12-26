@@ -1,0 +1,4 @@
+core/built
+sysweb/built
+**/*.dll
+**/*.exe

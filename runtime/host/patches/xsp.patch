@@ -1,0 +1,304 @@
+diff --git a/src/Mono.WebServer.XSP/XSPWorker.cs b/src/Mono.WebServer.XSP/XSPWorker.cs
+index f6224cb..cc29556 100644
+--- a/src/Mono.WebServer.XSP/XSPWorker.cs
++++ b/src/Mono.WebServer.XSP/XSPWorker.cs
+@@ -134,6 +134,23 @@ namespace Mono.WebServer.XSP
+ 			int port = localEP.Port;
+ 			VPathToHost vapp; 
+ 
++			// An address outside the only application must not reach it: the first request tells an application where it
++			// lives, and one that started under a wrong address stays wrong. "/App/" and "/app/" are the same place.
++			string root = server.OnlyRoot;
++			if (root != null) {
++				string path = rdata.Path ?? "/";
++				if (String.Compare (path, 0, root, 0, root.Length, StringComparison.OrdinalIgnoreCase) == 0)
++					rdata.Path = root + path.Substring (root.Length);
++				else if (String.Compare (path + "/", root, StringComparison.OrdinalIgnoreCase) == 0)
++					rdata.Path = root.Substring (0, root.Length - 1);
++				else {
++					byte [] away = path == "/" ? HttpErrors.Redirect (root) : HttpErrors.NotFound (path);
++					Write (away, 0, away.Length);
++					Close ();
++					return;
++				}
++			}
++
+ 			try {
+ 				vapp = server.GetApplicationForPath (vhost, port, rdata.Path, true);
+ 			} catch (Exception e){
+diff --git a/src/Mono.WebServer.XSP/XSPWorkerRequest.cs b/src/Mono.WebServer.XSP/XSPWorkerRequest.cs
+index 289de74..71849b2 100644
+--- a/src/Mono.WebServer.XSP/XSPWorkerRequest.cs
++++ b/src/Mono.WebServer.XSP/XSPWorkerRequest.cs
+@@ -37,6 +37,7 @@ using System.Configuration;
+ using System.Globalization;
+ using System.IO;
+ using System.Net;
++using System.Net.Sockets;
+ using System.Reflection;
+ using System.Text;
+ using System.Web;
+@@ -201,6 +202,7 @@ namespace Mono.WebServer
+ 
+ 			try {
+ 				GetRequestHeaders ();
++				PrepareBody ();
+ 			} catch {
+ 				CloseConnection ();
+ 				throw;
+@@ -238,6 +240,8 @@ namespace Mono.WebServer
+ 			inputLength = requestBroker.Read (requestId, 32*1024, out inputBuffer);
+ 		}
+ 
++		const int MaxLine = 64 * 1024;
++
+ 		string ReadLine ()
+ 		{
+ 			var text = new StringBuilder ();
+@@ -252,7 +256,7 @@ namespace Mono.WebServer
+ 				int count = 0;
+ 				byte b = 0;
+ 				int i;
+-				for (i = position; count < 8192 && i < inputLength; i++, count++) {
++				for (i = position; count < MaxLine && i < inputLength; i++, count++) {
+ 					b = inputBuffer [i];
+ 					if (b == '\r') {
+ 						cr = true;
+@@ -266,7 +270,7 @@ namespace Mono.WebServer
+ 				if (position >= inputLength && b == '\r' || b == '\n')
+ 					count++;
+ 
+-				if (count >= 8192 || count + text.Length >= 8192)
++				if (count >= MaxLine || count + text.Length >= MaxLine)
+ 					throw new InvalidOperationException ("Line too long.");
+ 
+ 				if (count <= 0) {
+@@ -299,11 +303,13 @@ namespace Mono.WebServer
+ 				headers = new Hashtable (StringComparer.InvariantCultureIgnoreCase);
+ 				while ((line = ReadLine ()) != null && line.Length > 0) {
+ 					int colon = line.IndexOf (':');
+-					if (colon == -1 || line.Length < colon + 2)
++					if (colon <= 0)
+ 						throw new Exception ();
+ 					string key = line.Substring (0, colon);
+ 					string value = line.Substring (colon + 1).Trim ();
+-					headers [key] = value;
++					// the same header twice means one list of values
++					var before = (string) headers [key];
++					headers [key] = String.IsNullOrEmpty (before) ? value : before + (String.Equals (key, "Cookie", StringComparison.OrdinalIgnoreCase) ? "; " : ", ") + value;
+ 				}
+ 			} catch (IOException) {
+ 				throw;
+@@ -312,16 +318,112 @@ namespace Mono.WebServer
+ 			}
+ 		}
+ 
++		// How much content the request brings along, and how much of it has been taken off the connection
++		long bodyDeclared, bodyTaken;
++		const int MaxPiecedBody = 256 * 1024 * 1024;
++
++		void PrepareBody ()
++		{
++			var coding = (string) headers ["Transfer-Encoding"];
++			bool pieces = coding != null && coding.IndexOf ("chunked", StringComparison.OrdinalIgnoreCase) >= 0;
++			Int64.TryParse ((string) headers ["Content-Length"], out bodyDeclared);
++			bodyTaken = System.Math.Max (0, inputLength - position);
++
++			var expect = (string) headers ["Expect"];
++			if (expect != null && expect.IndexOf ("100-continue", StringComparison.OrdinalIgnoreCase) >= 0 && (pieces || bodyTaken < bodyDeclared)) {
++				// the client asks whether it may send its content, and waits for the answer
++				byte [] yes = Encoding.ASCII.GetBytes ("HTTP/1.1 100 Continue\r\n\r\n");
++				Send (yes, 0, yes.Length);
++			}
++
++			if (pieces)
++				ReadPieces ();
++		}
++
++		// "Transfer-Encoding: chunked": content whose length wasn't known beforehand comes in pieces, each with its size in front.
++		// It is put together here, so that everything else sees an ordinary request.
++		void ReadPieces ()
++		{
++			var all = new MemoryStream ();
++			while (true) {
++				string line = ReadLine () ?? String.Empty;
++				int extra = line.IndexOf (';');
++				int size = Int32.Parse ((extra < 0 ? line : line.Substring (0, extra)).Trim (), NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture);
++				if (size == 0)
++					break;
++				if (size < 0 || all.Length + size > MaxPiecedBody)
++					throw new InvalidOperationException ("The request is too large.");
++				var piece = new byte [size];
++				if (ReadInput (piece, 0, size) != size)
++					throw new IOException ("The request ended in the middle of its content.");
++				all.Write (piece, 0, size);
++				ReadLine ();
++			}
++			while (ReadLine () != null) {
++				// headers after the content; nobody uses them
++			}
++
++			inputBuffer = all.ToArray ();
++			inputLength = inputBuffer.Length;
++			position = 0;
++			refilled = false;
++			headers.Remove ("Transfer-Encoding");
++			headers ["Content-Length"] = inputLength.ToString (CultureInfo.InvariantCulture);
++			bodyDeclared = bodyTaken = inputLength;
++		}
++
++		// What the application did not read must not stay on a connection that is used again: it would be taken for the next request.
++		bool SkipRestOfBody ()
++		{
++			long rest = bodyDeclared - bodyTaken;
++			if (rest > 1024 * 1024)
++				return false;
++			try {
++				while (rest > 0) {
++					byte [] ignored;
++					int read = requestBroker.Read (requestId, (int) System.Math.Min (rest, 32 * 1024), out ignored);
++					if (read <= 0)
++						return false;
++					rest -= read;
++				}
++				return true;
++			} catch (Exception) {
++				return false;
++			}
++		}
++
+ 		public override void CloseConnection ()
+ 		{
+ 			if (requestBroker == null)
+ 				return;
+ 			// We check for headersSent as broken user code might call
+ 			// CloseConnection at an early stage.
+-			requestBroker.Close (requestId, headersSent && keepAlive);
++			requestBroker.Close (requestId, headersSent && keepAlive && SkipRestOfBody ());
+ 			requestBroker = null;
+ 		}
+ 
++		public override bool CanTakeConnection {
++			get { return !secure && !no_libc && requestBroker != null; }
++		}
++
++		// The connection goes on as something else than HTTP. The stream uses the server's own handle and doesn't close it: the
++		// server does that when the request ends.
++		public override Stream TakeConnection (byte [] head)
++		{
++			if (!CanTakeConnection || headersSent)
++				return null;
++
++			const BindingFlags inside = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
++			Type handleType = typeof (Socket).Assembly.GetType ("System.Net.Sockets.SafeSocketHandle");
++			object handle = Activator.CreateInstance (handleType, inside, null, new object [] { socket, false }, null);
++			var connection = (Socket) Activator.CreateInstance (typeof (Socket), inside, null, new [] { AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp, handle }, null);
++
++			headersSent = true;
++			keepAlive = false;
++			Send (head, 0, head.Length);
++			return new NetworkStream (connection, true);
++		}
++
+ 		void AddConnectionHeader ()
+ 		{
+ 			if (!keepAlive) {
+@@ -584,7 +686,7 @@ namespace Mono.WebServer
+ 			if (!Int64.TryParse (content_length, out length))
+ 				return false;
+ 
+-			return (length <= inputLength);
++			return (length <= inputLength - position);
+ 		}
+ 
+ 		bool TryDirectory ()
+@@ -621,7 +723,7 @@ namespace Mono.WebServer
+ 
+ 		int ReadInput (byte [] buffer, int offset, int size)
+ 		{
+-			int length = inputLength - position;
++			int length = System.Math.Max (0, inputLength - position);
+ 			if (length > 0) {
+ 				if (length > size)
+ 					length = size;
+@@ -647,6 +749,7 @@ namespace Mono.WebServer
+ 				offset += read;
+ 				size -= read;
+ 				localsize += read;
++				bodyTaken += read;
+ 			}
+ 
+ 			return (length + localsize);
+@@ -755,14 +858,18 @@ namespace Mono.WebServer
+ 					int result = sendfile ((int) socket, (int) handle, ref offset, (IntPtr) length);
+ 					if (result == -1)
+ 					{
+-						var ex = new System.ComponentModel.Win32Exception();
+-						if (ex.NativeErrorCode == (int)Errno.EINTR || ex.NativeErrorCode == (int)Errno.EAGAIN)
+-						{
+-							// If socket was not ready for sending, let's keep retrying..
++						int errno = Marshal.GetLastWin32Error ();
++						if (errno == (int) Errno.EINTR)
++							continue;
++						if (errno == (int) Errno.EAGAIN) {
++							// not ready for sending: try again in a moment, without keeping a processor busy
++							System.Threading.Thread.Sleep (2);
+ 							continue;
+ 						}
++						if (errno == (int) Errno.EPIPE || errno == (int) Errno.ECONNRESET)
++							return; // the visitor went away, for example to the next page
+ 
+-						throw ex;
++						throw new IOException ("sendfile failed with error " + errno);
+ 					}
+ 
+ 					// sendfile() will set 'offset' for us
+@@ -827,7 +934,9 @@ namespace Mono.WebServer
+ 		internal enum Errno
+ 		{
+ 			EINTR = 4,
+-			EAGAIN = 11 // same as EWOULDBLOCK
++			EAGAIN = 11, // same as EWOULDBLOCK
++			EPIPE = 32,
++			ECONNRESET = 104
+ 		}
+ 	}
+ }
+diff --git a/src/Mono.WebServer/ApplicationServer.cs b/src/Mono.WebServer/ApplicationServer.cs
+index 2fa96a7..71df519 100644
+--- a/src/Mono.WebServer/ApplicationServer.cs
++++ b/src/Mono.WebServer/ApplicationServer.cs
+@@ -92,6 +92,11 @@ namespace Mono.WebServer
+ 
+ 		public bool SingleApplication { get; set; }
+ 
++		// "/app/" when this server has one application and it isn't the whole site, otherwise null
++		public string OnlyRoot {
++			get { return vpathToHost.Count == 1 && vpathToHost [0].vpath.Length > 1 ? vpathToHost [0].vpath : null; }
++		}
++
+ 		public IApplicationHost AppHost {
+ 			get { return vpathToHost [0].AppHost; }
+ 			set { vpathToHost [0].AppHost = value; }
+diff --git a/src/Mono.WebServer/HttpErrors.cs b/src/Mono.WebServer/HttpErrors.cs
+index 93bfefc..5c9c36c 100644
+--- a/src/Mono.WebServer/HttpErrors.cs
++++ b/src/Mono.WebServer/HttpErrors.cs
+@@ -62,11 +62,16 @@ namespace Mono.WebServer
+ 						  "Connection: close\r\n\r\n" +
+ 						  "<html><head><title>404 Not Found</title></head>\r\n" +
+ 						  "<body><h1>Not Found</h1>The requested URL {0} was not found on this " +
+-						  "server.<p>\r\n</body></html>\r\n", uri);
++						  "server.<p>\r\n</body></html>\r\n", System.Net.WebUtility.HtmlEncode (uri));
+ 
+ 			return Encoding.ASCII.GetBytes (s);
+ 		}
+ 
++		public static byte [] Redirect (string address)
++		{
++			return Encoding.ASCII.GetBytes ("HTTP/1.0 302 Found\r\nLocation: " + address + "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
++		}
++
+ 		public static byte [] BadRequest ()
+ 		{
+ 			return badRequest;

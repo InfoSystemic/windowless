@@ -1,0 +1,9 @@
+windowless
+Copyright 2026 InfoSystemic
+
+This product includes software developed by Kaden Webb at InfoSystemic
+(https://infosystemic.com).
+Source: https://github.com/InfoSystemic/windowless
+
+The patches contain lines of Mono and XSP, which stay under their MIT license;
+see THIRD_PARTY.md.

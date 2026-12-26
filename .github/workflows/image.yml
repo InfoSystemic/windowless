@@ -1,0 +1,56 @@
+# Builds the image from public sources and checks it with our own small sites and programs. No Acumatica anywhere in here.
+# A tag such as v0.96 also puts the image on GitHub's registry: ghcr.io/infosystemic/windowless
+name: image
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+concurrency:
+  group: image-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  files:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - name: Nothing in here that isn't ours
+        run: |
+          if git ls-files | grep -iE '\.(msi|dll|exe|pdb|so|bak|dump|p12|pfx|pem)$'; then echo "These files don't belong into the repository."; exit 1; fi
+          if git grep -nE 'ghp_|github_pat_|BEGIN [A-Z ]*PRIVATE KEY' -- ':!.github'; then echo "That looks like a key."; exit 1; fi
+      - name: The command starts
+        run: python3 -m py_compile windowless runtime/mksite.py && ./windowless --version && ./windowless up --help > /dev/null
+      - name: Shell scripts have no slips
+        run: git ls-files '*.sh' runtime/compiler | xargs shellcheck --severity=error --shell=bash
+  image:
+    needs: files
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: docker/setup-buildx-action@v3
+      - name: Build
+        uses: docker/build-push-action@v6
+        with:
+          context: runtime
+          load: true
+          tags: windowless:test
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+      - name: Check
+        run: ./runtime/tests/run.sh windowless:test
+      - name: Publish (only for a version tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          IMAGE=ghcr.io/infosystemic/windowless; VERSION=${GITHUB_REF_NAME#v}
+          echo "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker tag windowless:test "$IMAGE:$VERSION" && docker tag windowless:test "$IMAGE:latest"
+          docker push "$IMAGE:$VERSION" && docker push "$IMAGE:latest"

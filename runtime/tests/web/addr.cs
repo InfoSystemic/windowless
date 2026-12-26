@@ -1,0 +1,3 @@
+using System; using System.Web; using System.Web.SessionState;
+namespace Addr { public class Echo : IHttpHandler, IRequiresSessionState { public bool IsReusable { get { return true; } } public void ProcessRequest(HttpContext c) { var r = c.Request; if (r.QueryString["go"] != null) { c.Response.Redirect(r.QueryString["go"]); return; }
+  c.Response.Write("path=" + r.Path + " file=" + r.FilePath + " raw=" + r.RawUrl + " url=" + r.Url.PathAndQuery + " rel=" + r.AppRelativeCurrentExecutionFilePath + " info=" + r.PathInfo + " header=" + r.Headers["AspFilterSessionId"] + " link=" + c.Response.ApplyAppPathModifier(r.QueryString["l"] ?? "~/x.aspx") + " ;"); } } }

@@ -1,0 +1,5 @@
+using System; using System.CodeDom.Compiler; using System.IO; using System.Text; using System.Web; using System.Web.Compilation;
+[assembly: PreApplicationStartMethod(typeof(Trial.Start), "Go")]
+namespace Trial { public static class Start { public static void Go() { BuildProvider.RegisterBuildProvider(".runtime", typeof(Step)); } } public class Step : BuildProvider { }
+ class Tell : ClientBuildManagerCallback { public StringBuilder B = new StringBuilder(); public override void ReportCompilerError(CompilerError e) { B.Append((e.IsWarning ? "warning " : "error ") + e.ErrorNumber + " in " + Path.GetFileName(e.FileName) + " line " + e.Line + ": " + e.ErrorText + "\n"); } public override void ReportProgress(string m) { B.Append("says: " + m + "\n"); } }
+ public class Try : IHttpHandler { public bool IsReusable { get { return true; } } public void ProcessRequest(HttpContext c) { var t = new Tell(); new ClientBuildManager("/copy", c.Request["copy"]).PrecompileApplication(t); c.Response.Write(t.B + "end"); } } }

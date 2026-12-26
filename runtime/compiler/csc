@@ -1,0 +1,15 @@
+#!/bin/bash
+# Acumatica compiles the code of a customization project with the compiler in its own Bin/roslyn folder, a Windows program. gaps/Publishing.cs
+# sends that call here: the same compiler (Roslyn), with Mono's untouched core library and debug information that needs no Windows.
+unset MONO_ENV_OPTIONS                               # switches for the site's program, not for the compiler
+args=(); tmp=
+for a in "$@"; do
+  case "$a" in
+    /shared|/keepalive:*) ;;                       # a helper that stays in memory; not worth it for one call
+    @*) f=${a#@}; f=${f//\"/}; tmp=$(mktemp /tmp/csc.XXXXXX.rsp); sed -E 's#\\#/#g; s#"?/usr/lib/mono/4\.5/mscorlib\.dll"?#"/opt/acu-ref/mscorlib.dll"#g; s#/debug(\+|:full|:pdbonly)?( |$)#/debug:portable\2#g' "$f" > "$tmp"; args+=("@$tmp") ;;
+    *) args+=("$a") ;;
+  esac
+done
+t=$(date +%s%N); env -u MONO_IOMAP /usr/bin/mono /usr/lib/mono/4.5/csc.exe /nologo "${args[@]}"; rc=$?
+[ -n "$ACU_COMPILE_LOG" ] && echo "$(date +%T) $(( ($(date +%s%N)-t)/1000000 )) ms, result $rc, customization code" >> "$ACU_COMPILE_LOG"
+[ -n "$tmp" ] && rm -f "$tmp"; exit $rc

@@ -1,0 +1,59 @@
+# Caddy reverse proxy + static asset offload for Acumatica 2026 R2 on Linux.
+# Set ACU_SITE_ADDR to your domain for automatic Let's Encrypt HTTPS + HTTP/2,
+# or leave default (:8080) for plain HTTP behind localhost / SSH tunnel / Tailscale.
+
+(proxy_acu) {
+	reverse_proxy {$ACU_UPSTREAM:web:8080} {
+		transport http {
+			read_timeout 300s
+			write_timeout 300s
+		}
+	}
+}
+
+{$ACU_SITE_ADDR::8080} {
+	encode zstd gzip
+
+	# Block server-side config, binaries, and source files.
+	@sensitive {
+		path_regexp sensitive (?i)^/acu/(\([^/]+\)/)?(Web\.config|Global\.asax|Bin/|App_Code/|App_Data/|App_RuntimeCode/|.*(\.config|\.cs|\.dll|\.pdb|\.licx))$
+	}
+	handle @sensitive {
+		respond 403
+	}
+
+	# Serve static assets directly off disk (including cookieless /(W(1))/ paths);
+	# *.html files proxy to Mono so ModernUIOwinRegistration auth & customizations run.
+	@static_window {
+		path_regexp sw ^/acu/\([^/]+\)/((?:Scripts|Content|App_Themes|Icons|fonts|Sounds)/.*\.(?:js|css|svg|png|jpg|jpeg|gif|webp|ico|woff2?|ttf|eot|map|mp3|wav))$
+	}
+	handle @static_window {
+		rewrite * /acu/{re.sw.1}
+		root * /srv
+		@exists_w file
+		handle @exists_w {
+			header Cache-Control "public, max-age=86400"
+			header X-Acu-Served-By "caddy-static"
+			file_server
+		}
+		import proxy_acu
+	}
+
+	@static_prefix {
+		path_regexp sp ^/acu/((?:Scripts|Content|App_Themes|Icons|fonts|Sounds)/.*\.(?:js|css|svg|png|jpg|jpeg|gif|webp|ico|woff2?|ttf|eot|map|mp3|wav))$
+	}
+	handle @static_prefix {
+		root * /srv
+		@exists file
+		handle @exists {
+			header Cache-Control "public, max-age=86400"
+			header X-Acu-Served-By "caddy-static"
+			file_server
+		}
+		import proxy_acu
+	}
+
+	handle {
+		import proxy_acu
+	}
+}

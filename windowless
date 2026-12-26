@@ -1,0 +1,1092 @@
+#!/usr/bin/env python3
+"""windowless: Acumatica ERP sandboxes on a plain Linux server.
+
+    ./windowless up --msi ~/AcumaticaERPInstall-26.201.0265.msi
+
+One PostgreSQL server for all sandboxes, and for each sandbox one container with the site and one with Caddy in front of it.
+RabbitMQ is started only for sandboxes made with --events. For tests, demos and development; bring your own Acumatica installer.
+"""
+
+import argparse
+import html
+import http.cookiejar
+import json
+import os
+import platform
+import re
+import secrets
+import shutil
+import signal
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+DEFAULT_ROOT = Path(os.environ.get("WINDOWLESS_ROOT", str(SCRIPT_DIR / "state")))
+CADDYFILE = SCRIPT_DIR / "Caddyfile"
+MKSITE = SCRIPT_DIR / "runtime" / "mksite.py"
+AFTER_INSTALL_SQL = SCRIPT_DIR / "runtime" / "db" / "after-install.sql"
+VERSION = "0.96"
+DEFAULT_IMAGE = f"ghcr.io/infosystemic/windowless:{VERSION}"
+
+
+def sh(cmd, check=True, capture=False, input_text=None):
+    r = subprocess.run(
+        cmd,
+        text=True,
+        input=input_text,
+        stdout=subprocess.PIPE if capture else None,
+        stderr=subprocess.STDOUT if capture else None,
+    )
+    if check and r.returncode != 0:
+        # Only the first words: the rest of the command can hold passwords.
+        sys.exit(f"This step failed (exit {r.returncode}): {' '.join(cmd[:3])} ...\n{(r.stdout or '')[-2000:]}")
+    return r
+
+
+def preflight(root: Path):
+    """Says what is missing before anything is started."""
+    if platform.system() != "Linux" or platform.machine() != "x86_64":
+        sys.exit(f"This needs Linux on an Intel or AMD processor (x86_64). Found: {platform.system()} on {platform.machine()}.")
+    if not shutil.which("docker"):
+        sys.exit("Docker isn't installed. On Ubuntu or Debian: sudo apt-get install -y docker.io docker-buildx")
+    if sh(["docker", "info"], check=False, capture=True).returncode != 0:
+        sys.exit("Docker doesn't answer. Either it isn't running, or your user may not use it yet:\n"
+                 "  sudo usermod -aG docker $USER      (then sign out and in again)")
+    mem = dict(re.findall(r"(\w+):\s+(\d+) kB", Path("/proc/meminfo").read_text()))
+    ram = int(mem.get("MemTotal", 0)) / 2**20
+    if ram < 7.3:
+        print(f"Note: this server has {ram:.1f} GB of memory. 8 GB is the smallest size that was tested.", flush=True)
+    free = shutil.disk_usage(next(d for d in (root, *root.parents) if d.exists())).free / 2**30
+    if free < 30:
+        print(f"Note: {free:.0f} GB of free disk. The first installation needs about 25 GB for a while.", flush=True)
+
+
+def ensure_image(root: Path, image: str):
+    """Looks for the image on this server, then on GitHub, and otherwise builds it here from public sources."""
+    if sh(["docker", "image", "inspect", image], check=False, capture=True).returncode == 0:
+        return
+    print(f"Fetching the image {image}...", flush=True)
+    if sh(["docker", "pull", "-q", image], check=False, capture=True).returncode == 0:
+        return
+    log, t0 = root / "build.log", time.time()
+    root.mkdir(parents=True, exist_ok=True)
+    print(f"Not there to download. Building it here from public sources, 6 to 15 minutes (log: {log})...", flush=True)
+    with open(log, "w", encoding="utf-8") as lf:
+        rc = subprocess.run(["docker", "build", "--progress=plain", "-t", image, str(SCRIPT_DIR / "runtime")], stdout=lf, stderr=subprocess.STDOUT).returncode
+    if rc != 0:
+        sys.exit("Building the image failed. The last lines:\n" + "\n".join(log.read_text(encoding="utf-8", errors="replace").splitlines()[-25:]))
+    print(f"Built in {time.time()-t0:.0f}s.", flush=True)
+
+
+def site_url(inst: dict) -> str:
+    host = platform.node() if inst["bind"] == "0.0.0.0" else inst["bind"]
+    return f"https://{inst['domain']}/acu/" if inst.get("domain") else f"http://{host}:{inst['port']}/acu/"
+
+
+def is_public_bind(domain, bind) -> bool:
+    """True when exposed beyond localhost (--domain or non-loopback --bind)."""
+    if domain:
+        return True
+    return (bind or "127.0.0.1").strip().lower() not in ("127.0.0.1", "localhost", "::1")
+
+
+def gen_admin_password(length: int = 20) -> str:
+    """Generate a random >=16-char password with upper, lower, and digit."""
+    alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789-_"
+    while True:
+        pw = "".join(secrets.choice(alphabet) for _ in range(length))
+        if any(c.isupper() for c in pw) and any(c.islower() for c in pw) and any(c.isdigit() for c in pw):
+            return pw
+
+
+def load_cfg(root: Path) -> dict:
+    p = root / "config.json"
+    if not p.exists():
+        sys.exit(f"Not initialized at {root}. Run `windowless up --msi <path>` first.")
+    cfg = json.loads(p.read_text(encoding="utf-8"))
+    if re.fullmatch(re.escape(DEFAULT_IMAGE.rsplit(":", 1)[0]) + r":[\w.-]+", cfg.get("image", "")):
+        cfg["image"] = DEFAULT_IMAGE      # new sandboxes get the version of this command; older ones keep theirs until `upgrade`
+    return cfg
+
+
+def save_cfg(root: Path, cfg: dict):
+    root.mkdir(parents=True, exist_ok=True)
+    p = root / "config.json"
+    p.write_text(json.dumps(cfg, indent=2) + "\n", encoding="utf-8")
+    os.chmod(p, 0o600)
+
+
+def psql(cfg: dict, db: str, sql: str, user: str = "postgres", check=True) -> str:
+    r = sh(
+        [
+            "docker", "exec", "-e", f"PGPASSWORD={cfg['pg_admin_password']}",
+            cfg["db_container"], "psql", "-U", user, "-d", db, "-v", "ON_ERROR_STOP=1", "-At", "-c", sql,
+        ],
+        check=check,
+        capture=True,
+    )
+    return r.stdout.strip()
+
+
+def apply_after_install_sql(cfg: dict, db: str, app_role: str = "acuapp"):
+    if not AFTER_INSTALL_SQL.exists():
+        return
+    t0 = time.time()
+    r = sh(
+        [
+            "docker", "exec", "-i", "-e", f"PGPASSWORD={cfg['pg_admin_password']}",
+            cfg["db_container"], "psql", "-U", "postgres", "-d", db,
+            "-v", "ON_ERROR_STOP=1", "-v", f"app={app_role}", "-f", "-",
+        ],
+        check=False,
+        capture=True,
+        input_text=AFTER_INSTALL_SQL.read_text(encoding="utf-8"),
+    )
+    if r.returncode != 0:
+        sys.exit(f"after-install.sql failed on `{db}` (exit {r.returncode}):\n{r.stdout}")
+    print(f"Applied {AFTER_INSTALL_SQL.name} on `{db}` in {time.time()-t0:.2f}s.")
+
+
+def ensure_uid1000_ownership(image: str, site_dir: Path, data_dir: Path):
+    """Ensure uid 1000 (`acu`) owns writable site/data dirs regardless of the host user's uid."""
+    data_dir.mkdir(parents=True, exist_ok=True)
+    sh([
+        "docker", "run", "--rm", "--user", "0",
+        "-v", f"{site_dir}:/site", "-v", f"{data_dir}:/data",
+        image, "sh", "-c",
+        "chmod a+rX /site && chown -R 1000:1000 /site/App_Data /data && "
+        "([ ! -f /site/Web.config ] || (chmod 640 /site/Web.config && chown 1000:1000 /site/Web.config)) && "
+        "([ ! -d /site/App_RuntimeCode ] || chown -R 1000:1000 /site/App_RuntimeCode)",
+    ])
+
+
+def rm_tree_safe(path: Path, image: str):
+    if not path.exists():
+        return
+    shutil.rmtree(path, ignore_errors=True)
+    if path.exists():
+        sh(["docker", "run", "--rm", "--user", "0", "-v", f"{path.parent}:/p", image, "rm", "-rf", f"/p/{path.name}"], check=False)
+
+
+def prepare_site(
+    root: Path,
+    cfg: dict,
+    site_dir: Path,
+    data_dir: Path,
+    db_name: str,
+    image: str,
+    use_cache: bool = True,
+    rabbit_url: str = None,
+) -> bool:
+    """Create a sandbox site via runtime/mksite.py (single source of truth), seed pre-warmed caches, and normalize uid 1000."""
+    rm_tree_safe(site_dir, image)
+    site_dir.parent.mkdir(parents=True, exist_ok=True)
+    if not MKSITE.exists():
+        sys.exit(f"Missing {MKSITE}")
+
+    mksite_cmd = [
+        sys.executable, str(MKSITE),
+        cfg["files_base"], str(site_dir),
+        "--db", cfg["db_container"], "--name", db_name,
+        "--user", "acuapp", "--password", cfg["pg_app_password"],
+    ]
+    if rabbit_url:
+        mksite_cmd += ["--rabbit", rabbit_url]
+    r = sh(mksite_cmd, check=False, capture=True)
+    if r.returncode != 0:
+        sys.exit(f"mksite.py failed:\n{r.stdout}")
+
+    # Flip compilation debug="false" for faster runtime and no .pdb generation
+    conf = site_dir / "Web.config"
+    xml_text = conf.read_text(encoding="utf-8")
+    xml_text = re.sub(r'(<compilation\b[^>]*\bdebug=")true(")', r'\1false\2', xml_text, count=1)
+    conf.write_text(xml_text, encoding="utf-8")
+
+    # App_Data must be a real copy (not hard links) preserving exact timestamps
+    cache_dir = Path(cfg["template_cache"]) if cfg.get("template_cache") else (root / "template_cache")
+    seeded = use_cache and (cache_dir / "App_Data").exists()
+    shutil.rmtree(site_dir / "App_Data", ignore_errors=True)
+    src_app_data = (cache_dir / "App_Data") if seeded else (Path(cfg["files_base"]) / "App_Data")
+    sh(["cp", "-a", str(src_app_data), str(site_dir / "App_Data")])
+
+    data_dir.mkdir(parents=True, exist_ok=True)
+    if seeded and (cache_dir / "aspnet").exists():
+        rm_tree_safe(data_dir / "aspnet", image)
+        sh(["cp", "-a", str(cache_dir / "aspnet"), str(data_dir / "aspnet")])
+
+    ensure_uid1000_ownership(image, site_dir, data_dir)
+    return seeded
+
+
+def ensure_network_and_db(root: Path, cfg: dict):
+    net = cfg["network"]
+    if sh(["docker", "network", "inspect", net], check=False, capture=True).returncode != 0:
+        sh(["docker", "network", "create", net], capture=True)
+
+    db_name = cfg["db_container"]
+    pgdata = root / "pgdata"
+    pgdata.mkdir(parents=True, exist_ok=True)
+
+    r = sh(["docker", "inspect", db_name, "--format", "{{.State.Running}}"], check=False, capture=True)
+    if r.returncode != 0:
+        print(f"Starting PostgreSQL 18 container ({db_name})...")
+        sh([
+            "docker", "run", "-d", "--name", db_name, "--network", net, "--restart", "unless-stopped",
+            "-e", f"POSTGRES_PASSWORD={cfg['pg_admin_password']}",
+            "-v", f"{pgdata}:/var/lib/postgresql",
+            "postgres:18", "postgres",
+            "-c", "shared_buffers=512MB", "-c", "effective_cache_size=2GB",
+            "-c", "work_mem=16MB", "-c", "maintenance_work_mem=256MB",
+            "-c", "max_connections=150", "-c", "checkpoint_completion_target=0.9",
+            "-c", "synchronous_commit=off",
+        ], capture=True)
+    elif r.stdout.strip() != "true":
+        sh(["docker", "start", db_name], capture=True)
+
+    for _ in range(60):
+        # Use TCP (-h 127.0.0.1) so we don't match postgres's Unix-socket-only temporary initdb server.
+        if sh(
+            [
+                "docker", "exec", "-e", f"PGPASSWORD={cfg['pg_admin_password']}",
+                db_name, "psql", "-h", "127.0.0.1", "-U", "postgres", "-d", "postgres", "-At", "-c", "SELECT 1;",
+            ],
+            check=False, capture=True,
+        ).returncode == 0:
+            break
+        time.sleep(0.5)
+    else:
+        sys.exit("PostgreSQL 18 failed to become ready.")
+
+    app_pw = cfg["pg_app_password"].replace("'", "''")
+    psql(
+        cfg, "postgres",
+        f"DO $$ BEGIN IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'acuapp') THEN "
+        f"CREATE ROLE acuapp LOGIN PASSWORD '{app_pw}' SUPERUSER; "
+        f"ELSE ALTER ROLE acuapp WITH PASSWORD '{app_pw}' SUPERUSER; END IF; END $$;",
+    )
+
+
+def ensure_mq(root: Path, cfg: dict) -> str:
+    """Start optional internal-only RabbitMQ 4.2 container (<prefix>-mq) for Business Events & Push Notifications."""
+    net = cfg["network"]
+    if sh(["docker", "network", "inspect", net], check=False, capture=True).returncode != 0:
+        sh(["docker", "network", "create", net], capture=True)
+
+    changed = False
+    if not cfg.get("mq_container"):
+        cfg["mq_container"] = f"{cfg['prefix']}-mq"
+        changed = True
+    if not cfg.get("mq_password"):
+        cfg["mq_password"] = secrets.token_hex(12)
+        changed = True
+    if changed:
+        save_cfg(root, cfg)
+
+    mq_name = cfg["mq_container"]
+    mq_pass = cfg["mq_password"]
+    since_ts = None
+    r = sh(["docker", "inspect", mq_name, "--format", "{{.State.Running}}"], check=False, capture=True)
+    if r.returncode != 0:
+        since_ts = str(int(time.time()) - 1)
+        print(f"Starting RabbitMQ 4.2 container ({mq_name})...", flush=True)
+        sh([
+            "docker", "run", "-d", "--name", mq_name, "--network", net, "--restart", "unless-stopped",
+            "--memory", "512m", "--ulimit", "nofile=65536:65536",
+            "-e", "RABBITMQ_DEFAULT_VHOST=acumatica",
+            "-e", "RABBITMQ_DEFAULT_USER=acumatica",
+            "-e", f"RABBITMQ_DEFAULT_PASS={mq_pass}",
+            "-v", f"{mq_name}-data:/var/lib/rabbitmq",
+            "rabbitmq:4.2-alpine",
+        ], capture=True)
+    elif r.stdout.strip() != "true":
+        since_ts = str(int(time.time()) - 1)
+        sh(["docker", "start", mq_name], capture=True)
+
+    # Never `docker exec` as root before RabbitMQ is up (breaks .erlang.cookie); wait for "startup complete" in logs.
+    log_cmd = ["docker", "logs"] + (["--since", since_ts] if since_ts else []) + [mq_name]
+    for _ in range(90):
+        r_log = sh(log_cmd, check=False, capture=True)
+        if "startup complete" in (r_log.stdout or "").lower():
+            break
+        r_st = sh(["docker", "inspect", mq_name, "--format", "{{.State.Running}}"], check=False, capture=True)
+        if r_st.returncode != 0 or r_st.stdout.strip() != "true":
+            sys.exit(f"RabbitMQ container `{mq_name}` stopped unexpectedly:\n{(r_log.stdout or '')[-1000:]}")
+        time.sleep(1.0)
+    else:
+        sys.exit(f"RabbitMQ container `{mq_name}` did not report startup complete in time.")
+
+    return mq_name
+
+
+def ensure_mq_vhost(root: Path, cfg: dict, vhost: str) -> str:
+    """Create an isolated per-sandbox RabbitMQ virtual host and grant permissions to `acumatica`."""
+    mq_name = ensure_mq(root, cfg)
+    sh(["docker", "exec", "-u", "rabbitmq", mq_name, "rabbitmqctl", "add_vhost", vhost], capture=True)
+    sh(["docker", "exec", "-u", "rabbitmq", mq_name, "rabbitmqctl", "set_permissions", "-p", vhost, "acumatica", ".*", ".*", ".*"], capture=True)
+    return f"amqp://acumatica:{cfg['mq_password']}@{mq_name}/{vhost}"
+
+
+def delete_mq_vhost(cfg: dict, vhost: str):
+    """Delete a sandbox's RabbitMQ virtual host on `rm` (harmless if container is absent or vhost already deleted)."""
+    mq_name = cfg.get("mq_container")
+    if not mq_name or not vhost:
+        return
+    r = sh(["docker", "inspect", mq_name, "--format", "{{.State.Running}}"], check=False, capture=True)
+    if r.returncode == 0 and r.stdout.strip() == "true":
+        sh(["docker", "exec", "-u", "rabbitmq", mq_name, "rabbitmqctl", "delete_vhost", vhost], check=False, capture=True)
+
+
+def clone_database(cfg: dict, src_db: str, dst_db: str) -> float:
+    t0 = time.time()
+    psql(cfg, "postgres", f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{src_db}' AND pid <> pg_backend_pid();")
+    psql(cfg, "postgres", f'DROP DATABASE IF EXISTS "{dst_db}";')
+    psql(cfg, "postgres", f'CREATE DATABASE "{dst_db}" WITH TEMPLATE "{src_db}" OWNER acuapp STRATEGY = FILE_COPY;')
+    return time.time() - t0
+
+
+def warm_template_cache(root: Path, cfg: dict, image: str, ram: str = "8g", cpus: str = None):
+    """Start acu_template once with warm-up enabled so App_Data/TypeCache and /data/aspnet are pre-seeded."""
+    cache_dir, cache_tmp = root / "template_cache", root / "template_cache.tmp"
+    tmp_site, tmp_data = root / "_warm_site", root / "_warm_data"
+    warm_c = f"{cfg['prefix']}-template-warm"
+    sh(["docker", "rm", "-f", warm_c], check=False, capture=True)
+    rm_tree_safe(tmp_site, image)
+    rm_tree_safe(tmp_data, image)
+    rm_tree_safe(cache_tmp, image)
+
+    t0 = time.time()
+    print("Preparing everything that is slow the first time (needed once, 10 to 45 minutes)...", flush=True)
+    prepare_site(root, cfg, tmp_site, tmp_data, cfg["template_db"], image, use_cache=False)
+
+    run_args = ["docker", "run", "-d", "--name", warm_c, "--network", cfg["network"], "--memory", ram]
+    if cpus:
+        run_args += ["--cpus", str(cpus)]
+    run_args += ["-e", "ACU_WARM_USER=admin", "-e", "ACU_WARM_PASSWORD=setup", "-e", "ACU_SEARCH_INDEX=1", "-v", f"{tmp_site}:/site", "-v", f"{tmp_data}:/data", image]
+    sh(run_args, capture=True)
+
+    ready = False
+    seen_warm = set()
+    try:
+        # Allow up to 90 minutes: on a server with 4 CPUs the pages took 20 and the index for the search takes several more; warm.sh
+        # may also ask for a page a second time after Acumatica's own limit of 5 minutes. A container that dies is noticed below.
+        while time.time() - t0 < 5400:
+            r_log = sh(["docker", "logs", warm_c], check=False, capture=True)
+            lines = (r_log.stdout or "").splitlines()
+            for ln in lines:
+                if "[warm-up" in ln and ln not in seen_warm:
+                    seen_warm.add(ln)
+                    print(f"  {ln}", flush=True)
+            if any(re.search(r"\[warm-up \d+ s\] ready$", ln) for ln in lines):
+                ready = True
+                break
+            if any("could not sign in for the warm-up" in ln for ln in lines):
+                print("  WARN: template warm-up could not sign in.", flush=True)
+                break
+            r_st = sh(["docker", "inspect", warm_c, "--format", "{{.State.Running}}"], check=False, capture=True)
+            if r_st.returncode != 0 or r_st.stdout.strip() != "true":
+                print(f"  WARN: template warm-up exited early:\n{(r_log.stdout or '')[-1000:]}", flush=True)
+                break
+            time.sleep(2)
+    finally:
+        sh(["docker", "stop", "-t", "15", warm_c], check=False, capture=True)
+        sh(["docker", "rm", "-f", warm_c], check=False, capture=True)
+
+    if ready:
+        cache_tmp.mkdir(parents=True, exist_ok=True)
+        sh(["cp", "-a", str(tmp_site / "App_Data"), str(cache_tmp / "App_Data")])
+        if (tmp_data / "aspnet").exists():
+            sh(["cp", "-a", str(tmp_data / "aspnet"), str(cache_tmp / "aspnet")])
+        rm_tree_safe(cache_dir, image)
+        os.rename(cache_tmp, cache_dir)
+        print(f"Prepared in {time.time()-t0:.1f}s.", flush=True)
+    else:
+        rm_tree_safe(cache_tmp, image)
+        print(f"Template warm-up did not finish after {time.time()-t0:.1f}s (cache not marked ready).", flush=True)
+
+    rm_tree_safe(tmp_site, image)
+    rm_tree_safe(tmp_data, image)
+    return cache_dir, ready
+
+
+def start_instance_containers(root: Path, cfg: dict, name: str):
+    inst = cfg["instances"][name]
+    image = inst.get("image", cfg["image"])
+    site_dir, data_dir = Path(inst["site_dir"]), Path(inst["data_dir"])
+    web_c, proxy_c = inst["web_container"], inst["proxy_container"]
+    sh(["docker", "rm", "-f", web_c, proxy_c], check=False, capture=True)
+
+    run_args = [
+        "docker", "run", "-d", "--name", web_c, "--network", cfg["network"],
+        "--restart", "unless-stopped", "--memory", inst.get("ram", "8g"),
+    ]
+    if inst.get("cpus"):
+        run_args += ["--cpus", str(inst["cpus"])]
+    if inst.get("warm_user"):
+        wpw = inst.get("warm_password") or inst.get("admin_password") or "setup"
+        run_args += ["-e", f"ACU_WARM_USER={inst['warm_user']}", "-e", f"ACU_WARM_PASSWORD={wpw}"]
+    if inst.get("warm_screens"):
+        run_args += ["-e", f"ACU_WARM_SCREENS={inst['warm_screens']}"]
+    run_args += ["-v", f"{site_dir}:/site", "-v", f"{data_dir}:/data", image]
+    sh(run_args, capture=True)
+
+    domain, bind, port = inst.get("domain"), inst.get("bind", "127.0.0.1"), inst["port"]
+    site_addr = domain if domain else ":8080"
+    proxy_ports = ["-p", "80:80", "-p", "443:443"] if domain else ["-p", f"{bind}:{port}:8080"]
+    caddy_data, caddy_cfg = root / "caddy" / name / "data", root / "caddy" / name / "config"
+    caddy_data.mkdir(parents=True, exist_ok=True)
+    caddy_cfg.mkdir(parents=True, exist_ok=True)
+    sh([
+        "docker", "run", "-d", "--name", proxy_c, "--network", cfg["network"], "--restart", "unless-stopped",
+        *proxy_ports, "-e", f"ACU_SITE_ADDR={site_addr}", "-e", f"ACU_UPSTREAM={web_c}:8080",
+        "-v", f"{CADDYFILE}:/etc/caddy/Caddyfile:ro", "-v", f"{site_dir}:/srv/acu:ro",
+        "-v", f"{caddy_data}:/data", "-v", f"{caddy_cfg}:/config", "caddy:2-alpine",
+    ], capture=True)
+
+
+def unpack_msi_atomic(root: Path, msi: Path, image: str, prefix: str) -> Path:
+    """Unpack MSI into a temporary directory and atomically rename when complete."""
+    unpacked = root / "product"
+    if unpacked.exists():
+        hits = list(unpacked.glob("**/Files/Web.config"))
+        if hits:
+            print(f"Reusing already-unpacked MSI at {hits[0].parent.parent}.", flush=True)
+            return hits[0].parent.parent
+        rm_tree_safe(unpacked, image)
+
+    tmp_dir = root / "product.tmp"
+    rm_tree_safe(tmp_dir, image)
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    sh(["docker", "run", "--rm", "--user", "0", "-v", f"{tmp_dir}:/out", image, "chown", "1000:1000", "/out"], capture=True)
+
+    msi_c = f"{prefix}-msi-extract"
+    sh(["docker", "rm", "-f", msi_c], check=False, capture=True)
+    print(f"Unpacking {msi.name} on Linux (msiextract)...", flush=True)
+    t0 = time.time()
+    try:
+        r_msi = sh(
+            ["docker", "run", "--rm", "--name", msi_c, "-v", f"{msi}:/input.msi:ro", "-v", f"{tmp_dir}:/out", image, "msiextract", "-C", "/out", "/input.msi"],
+            check=False,
+            capture=True,
+        )
+    finally:
+        sh(["docker", "rm", "-f", msi_c], check=False, capture=True)
+
+    if r_msi.returncode != 0:
+        rm_tree_safe(tmp_dir, image)
+        sys.exit(f"msiextract failed (exit {r_msi.returncode}):\n{r_msi.stdout[-2000:]}")
+    if not list(tmp_dir.glob("**/Files/Web.config")):
+        rm_tree_safe(tmp_dir, image)
+        sys.exit(f"Could not find Files/Web.config inside unpacked MSI at {tmp_dir}")
+
+    os.rename(tmp_dir, unpacked)
+    product_dir = list(unpacked.glob("**/Files/Web.config"))[0].parent.parent
+    print(f"MSI unpacked in {time.time()-t0:.1f}s -> {product_dir}", flush=True)
+    return product_dir
+
+
+def cmd_init(args):
+    root = Path(args.root).resolve()
+    preflight(root)
+    root.mkdir(parents=True, exist_ok=True)
+    cfg_path = root / "config.json"
+    existing = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.exists() else {}
+
+    cfg = {
+        "prefix": existing.get("prefix", args.prefix),
+        "image": args.image or existing.get("image", DEFAULT_IMAGE),
+        "network": existing.get("network", f"{existing.get('prefix', args.prefix)}-net"),
+        "db_container": existing.get("db_container", f"{existing.get('prefix', args.prefix)}-db"),
+        "pg_admin_password": args.pg_password or existing.get("pg_admin_password") or secrets.token_hex(12),
+        "pg_app_password": args.app_password or existing.get("pg_app_password") or secrets.token_hex(12),
+        "template_db": existing.get("template_db", "acu_template"),
+        "instances": existing.get("instances", {}),
+        "files_ready": bool(existing.get("files_ready", False)),
+        "template_db_ready": bool(existing.get("template_db_ready", False)),
+        "template_warm": bool(existing.get("template_warm", False)),
+        "template_warm_skipped": bool(existing.get("template_warm_skipped", False)),
+    }
+    for k in ("files_base", "template_cache", "mq_container", "mq_password"):
+        if k in existing:
+            cfg[k] = existing[k]
+
+    ensure_image(root, cfg["image"])
+    files_base = Path(cfg.get("files_base", str(root / "files_base")))
+    need_files = (not cfg["files_ready"]) or (not (files_base / "Web.config").exists())
+    need_db = args.force_db or (not cfg["template_db_ready"])
+    was_db_ready_before = cfg["template_db_ready"] and (not args.force_db)
+
+    product_dir = None
+    if need_files or (need_db and not args.pg_dump):
+        if args.product_dir:
+            product_dir = Path(args.product_dir).resolve()
+            if not (product_dir / "Files" / "Web.config").exists():
+                sys.exit(f"Invalid --product-dir: {product_dir}/Files/Web.config not found")
+        elif args.msi:
+            msi = Path(args.msi).resolve()
+            if not msi.exists():
+                sys.exit(f"MSI not found: {msi}")
+            product_dir = unpack_msi_atomic(root, msi, cfg["image"], cfg["prefix"])
+        else:
+            # Allow resuming ac.exe from an already-unpacked root/product if present
+            hits = list((root / "product").glob("**/Files/Web.config")) if (root / "product").exists() else []
+            if hits:
+                product_dir = hits[0].parent.parent
+                print(f"Reusing already-unpacked MSI at {product_dir}.", flush=True)
+            else:
+                sys.exit("Specify either --msi <path> or --product-dir <path>")
+
+    if need_files:
+        assert product_dir is not None
+        files_tmp = root / "files_base.tmp"
+        rm_tree_safe(files_tmp, cfg["image"])
+        rm_tree_safe(files_base, cfg["image"])
+        print(f"Preparing base site tree at {files_base}...", flush=True)
+        if sh(["cp", "-al", str(product_dir / "Files"), str(files_tmp)], check=False, capture=True).returncode != 0:
+            rm_tree_safe(files_tmp, cfg["image"])
+            sh(["cp", "-a", str(product_dir / "Files"), str(files_tmp)])
+        sh(["chmod", "-R", "a+rX", str(files_tmp)], check=False)
+        os.rename(files_tmp, files_base)
+        cfg["files_base"] = str(files_base)
+        cfg["files_ready"] = True
+    save_cfg(root, cfg)
+
+    ensure_network_and_db(root, cfg)
+
+    exists = psql(cfg, "postgres", "SELECT 1 FROM pg_database WHERE datname='acu_template';")
+    if not need_db and exists != "1":
+        print("Template database `acu_template` is missing in PostgreSQL; rebuilding...", flush=True)
+        need_db = True
+        was_db_ready_before = False
+        if not args.pg_dump and product_dir is None:
+            if args.msi:
+                product_dir = unpack_msi_atomic(root, Path(args.msi).resolve(), cfg["image"], cfg["prefix"])
+            elif args.product_dir:
+                product_dir = Path(args.product_dir).resolve()
+            else:
+                sys.exit("Template DB is missing; re-run with --msi <path> or --product-dir <path>.")
+
+    if not need_db:
+        print("Template database `acu_template` is already ready (use --force-db to rebuild).", flush=True)
+    else:
+        if exists == "1" and not args.force_db:
+            print("Previous initialization did not finish (`template_db_ready` is not set); dropping partial `acu_template` and rebuilding...", flush=True)
+        cfg["template_db_ready"] = False
+        cfg["template_warm"] = False
+        cfg["template_warm_skipped"] = False
+        save_cfg(root, cfg)
+
+        psql(cfg, "postgres", "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = 'acu_template' AND pid <> pg_backend_pid();")
+        psql(cfg, "postgres", "DROP DATABASE IF EXISTS acu_template;")
+        if args.pg_dump:
+            dump = Path(args.pg_dump).resolve()
+            if not dump.exists():
+                sys.exit(f"pg_dump file not found: {dump}")
+            print(f"Restoring `acu_template` from {dump.name}...", flush=True)
+            t0 = time.time()
+            psql(cfg, "postgres", "CREATE DATABASE acu_template OWNER acuapp;")
+            sh(["docker", "cp", str(dump), f"{cfg['db_container']}:/tmp/template.dump"])
+            sh(["docker", "exec", "-e", f"PGPASSWORD={cfg['pg_admin_password']}", cfg["db_container"], "pg_restore", "-U", "postgres", "-d", "acu_template", "-j", "4", "--no-owner", "--role=acuapp", "/tmp/template.dump"], check=False)
+            sh(["docker", "exec", cfg["db_container"], "rm", "-f", "/tmp/template.dump"])
+            print(f"Restored `acu_template` in {time.time()-t0:.1f}s.", flush=True)
+        else:
+            assert product_dir is not None
+            install_log = root / "install.log"
+            ac_c = f"{cfg['prefix']}-ac-install"
+            sh(["docker", "rm", "-f", ac_c], check=False, capture=True)
+            print(f"Creating the database with Acumatica's own installer (sample company: {args.data}; log: {install_log})...", flush=True)
+            t0 = time.time()
+            cmd_ac = [
+                "docker", "run", "--rm", "--name", ac_c, "--network", cfg["network"],
+                "-e", "MONO_IOMAP=all", "-e", "LD_PRELOAD=/opt/acu-host/libwinfs.so", "-e", "WINFS_ROOTS=/product",
+                "-v", f"{product_dir}:/product", cfg["image"],
+                "mono", "/product/Data/ac.exe", "-cm:DBMaint", "-t:PgSql",
+                f"-s:{cfg['db_container']}", "-u:postgres", f"-p:{cfg['pg_admin_password']}",
+                "-sw:False", "-n:True", "-d:acu_template", "-b:True",
+                "-c:ci=1;", f"-c:ci=2;cp=1;ct={args.data};cv=True;cn=Company;", "-op:Forced",
+            ]
+            last_pct = -5
+            tail_lines = []
+            proc = None
+            try:
+                with open(install_log, "w", encoding="utf-8", errors="replace") as lf:
+                    proc = subprocess.Popen(cmd_ac, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace", bufsize=1)
+                    assert proc.stdout is not None
+                    for raw_line in proc.stdout:
+                        lf.write(raw_line)
+                        lf.flush()
+                        s = raw_line.strip()
+                        if s:
+                            tail_lines.append(s)
+                            if len(tail_lines) > 30:
+                                tail_lines.pop(0)
+                        m_pct = re.search(r"Progress:\s*(\d+(?:\.\d+)?)%", s)
+                        if m_pct:
+                            pct = int(float(m_pct.group(1)))
+                            step = (pct // 5) * 5
+                            if step > last_pct:
+                                last_pct = step
+                                print(f"  ac.exe progress: {step:3d}% ({time.time()-t0:.0f}s)", flush=True)
+                        elif s.startswith("Stage:"):
+                            print(f"  ac.exe {s} ({time.time()-t0:.0f}s)", flush=True)
+                    rc = proc.wait()
+            finally:
+                if proc is not None and proc.poll() is None:
+                    proc.terminate()
+                sh(["docker", "rm", "-f", ac_c], check=False, capture=True)
+            if rc != 0:
+                print(f"ac.exe failed (exit {rc}). Last {len(tail_lines)} lines of {install_log}:", flush=True)
+                for ln in tail_lines:
+                    print(f"  {ln}", flush=True)
+                sys.exit(rc)
+            print(f"Database created in {time.time()-t0:.1f}s.", flush=True)
+
+        psql(cfg, "acu_template", "UPDATE users SET password='setup', passwordchangeonnextlogin=false WHERE username='admin';", check=False)
+        psql(cfg, "postgres", "ALTER DATABASE acu_template OWNER TO acuapp;")
+        apply_after_install_sql(cfg, "acu_template", app_role="acuapp")
+        cfg["template_db_ready"] = True
+        save_cfg(root, cfg)
+
+    if (root / "product").exists() or (root / "product.tmp").exists():
+        rm_tree_safe(root / "product", cfg["image"])
+        rm_tree_safe(root / "product.tmp", cfg["image"])
+
+    if args.skip_warm:
+        print("Skipping template warm-up (--skip-warm); first screen loads will be slower.", flush=True)
+        cfg["template_warm_skipped"] = True
+        save_cfg(root, cfg)
+    elif not cfg["template_warm"]:
+        if was_db_ready_before:
+            print("Template database is ready, but template warm-up did not finish (`template_warm` is not set); running warm-up now (or pass --skip-warm to skip)...", flush=True)
+        cache_dir, warm_ok = warm_template_cache(root, cfg, cfg["image"], ram=args.ram, cpus=args.cpus)
+        if not warm_ok:
+            cfg["template_warm"] = False
+            save_cfg(root, cfg)
+            sys.exit("The preparation didn't finish. Run the same command again, or add `--skip-warm`.")
+        cfg["template_cache"] = str(cache_dir)
+        cfg["template_warm"] = True
+        cfg["template_warm_skipped"] = False
+        save_cfg(root, cfg)
+    else:
+        print("The preparation is already done.", flush=True)
+
+    print(f"\nReady at {root}. A sandbox: ./windowless create NAME --port 8080", flush=True)
+
+
+def cmd_create(args):
+    root = Path(args.root).resolve()
+    cfg = load_cfg(root)
+    if not cfg.get("files_ready") or not cfg.get("template_db_ready"):
+        sys.exit(
+            "Template is not ready (`template_db_ready` is not set; previous `init`/`up` did not finish). "
+            "Run `windowless up` again; it continues with the last finished step."
+        )
+    if not cfg.get("template_warm") and not cfg.get("template_warm_skipped"):
+        sys.exit(
+            "Template warm-up did not finish (`template_warm` is not set). "
+            "Run `windowless up` again to finish it (or pass `--skip-warm`)."
+        )
+
+    name = args.name
+    if not re.match(r"^[a-z0-9][a-z0-9_-]{0,30}$", name):
+        sys.exit("Instance name must match ^[a-z0-9][a-z0-9_-]{0,30}$")
+    if name in cfg["instances"]:
+        sys.exit(f"Instance `{name}` already exists.")
+
+    # Public sandboxes (--domain or non-loopback --bind) must never use the default password `setup`.
+    public = is_public_bind(args.domain, args.bind)
+    req_admin_pw = getattr(args, "admin_password", None)
+    keep_demo_users = bool(getattr(args, "keep_demo_users", False))
+    if public:
+        if req_admin_pw is not None:
+            if req_admin_pw.strip().lower() == "setup" or len(req_admin_pw) < 8:
+                sys.exit("Refusing default or short admin password for a public sandbox. Omit --admin-password to generate a strong random password.")
+            admin_pw_to_set = req_admin_pw
+        else:
+            admin_pw_to_set = gen_admin_password(20)
+    else:
+        admin_pw_to_set = req_admin_pw
+
+    if args.domain and any(i.get("domain") for i in cfg["instances"].values()):
+        sys.exit("There is already a sandbox with a domain on this server. Each one needs the ports 80 and 443 for itself.")
+    ensure_image(root, args.image or cfg["image"])
+    ensure_network_and_db(root, cfg)
+    src_db = args.from_db or cfg["template_db"]
+    src_events = False
+    src_admin_pw = None
+    if args.from_instance:
+        if args.from_instance not in cfg["instances"]:
+            sys.exit(f"Source instance `{args.from_instance}` not found.")
+        src_inst = cfg["instances"][args.from_instance]
+        src_db = src_inst["db"]
+        src_events = bool(src_inst.get("events"))
+        src_admin_pw = src_inst.get("admin_password")
+
+    # Clone inherits events if the source had them, and ALWAYS creates a new per-sandbox vhost `<name>` (never shares src's).
+    events = bool(getattr(args, "events", False)) or src_events
+    mq_vhost = name if events else None
+    rabbit_url = ensure_mq_vhost(root, cfg, mq_vhost) if events else None
+
+    db_name = f"acu_{name.replace('-', '_')}"
+    t_total = time.time()
+    print(f"Cloning PostgreSQL database `{src_db}` -> `{db_name}`...", flush=True)
+    print(f"  Database cloned in {clone_database(cfg, src_db, db_name):.2f}s.", flush=True)
+
+    # Apply unique admin password and deactivate other demo users before starting the site.
+    if admin_pw_to_set:
+        pw_sql = admin_pw_to_set.replace("'", "''")
+        psql(
+            cfg, db_name,
+            f"UPDATE users SET password='{pw_sql}', passwordchangeonnextlogin=false, isapproved=true, forbidloginwithpassword=false "
+            f"WHERE lower(username)='admin';",
+        )
+    if public and not keep_demo_users:
+        deact = psql(
+            cfg, db_name,
+            "WITH u AS (UPDATE users SET isapproved=false, forbidloginwithpassword=true "
+            "WHERE lower(username)<>'admin' AND (isapproved=true OR forbidloginwithpassword=false) RETURNING 1) "
+            "SELECT count(*) FROM u;",
+        )
+        print(f"  Public lockdown: set unique admin password and deactivated {deact} non-admin user(s) in `{db_name}` (pass --keep-demo-users to keep them).", flush=True)
+    elif public:
+        print(f"  Public bind: set unique admin password in `{db_name}` (--keep-demo-users kept other demo users active).", flush=True)
+
+    effective_admin_pw = admin_pw_to_set or src_admin_pw or "setup"
+    warm_password = args.warm_password if args.warm_password is not None else effective_admin_pw
+
+    inst_dir = root / "instances" / name
+    site_dir, data_dir = inst_dir / "site", inst_dir / "data"
+    img_use = args.image or cfg["image"]
+    t_fs = time.time()
+    seeded = prepare_site(root, cfg, site_dir, data_dir, db_name, img_use, rabbit_url=rabbit_url)
+    notes = []
+    if seeded:
+        notes.append("pre-warmed App_Data/TypeCache + aspnet")
+    if events:
+        notes.append(f"RabbitMQ={cfg['mq_container']}/{mq_vhost}")
+    note = f" ({'; '.join(notes)})" if notes else ""
+    print(f"  Prepared site via mksite.py{note} in {time.time()-t_fs:.2f}s.", flush=True)
+
+    prefix = cfg["prefix"]
+    cfg["instances"][name] = {
+        "db": db_name, "port": args.port, "bind": args.bind, "domain": args.domain,
+        "ram": args.ram, "cpus": args.cpus, "events": events, "mq_vhost": mq_vhost,
+        "admin_password": effective_admin_pw,
+        "warm_user": args.warm_user, "warm_password": warm_password, "warm_screens": args.warm_screens,
+        "image": img_use, "site_dir": str(site_dir), "data_dir": str(data_dir),
+        "web_container": f"{prefix}-{name}-web", "proxy_container": f"{prefix}-{name}-proxy",
+        "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    save_cfg(root, cfg)
+    start_instance_containers(root, cfg, name)
+    print(f"Sandbox `{name}` made and started in {time.time()-t_total:.0f}s. The first page takes about a minute.\n", flush=True)
+    print(f"  Open     {site_url(cfg['instances'][name])}\n  Sign in  admin / {effective_admin_pw}", flush=True)
+    if admin_pw_to_set:
+        print(f"           (kept in {root / 'config.json'}, readable only for you)", flush=True)
+
+
+def cmd_up(args):
+    """One-command quickstart: init (or resume unfinished init) if needed, then create/start the named sandbox."""
+    root = Path(args.root).resolve()
+    cfg_path = root / "config.json"
+    existing = json.loads(cfg_path.read_text(encoding="utf-8")) if cfg_path.exists() else {}
+    warm_done = bool(existing.get("template_warm") or existing.get("template_warm_skipped"))
+    init_done = bool(existing.get("files_ready") and existing.get("template_db_ready") and warm_done) and not args.force_db
+    if not init_done:
+        cmd_init(args)
+    cfg = load_cfg(root)
+    if args.name in cfg["instances"]:
+        ensure_network_and_db(root, cfg)
+        inst = cfg["instances"][args.name]
+        if inst.get("events"):
+            ensure_mq_vhost(root, cfg, inst.get("mq_vhost") or args.name)
+        sh(["docker", "start", inst["web_container"], inst["proxy_container"]])
+        print(f"Started the sandbox `{args.name}`: {site_url(inst)}")
+    else:
+        args.from_db = None
+        args.from_instance = None
+        cmd_create(args)
+
+
+def cmd_clone(args):
+    args.from_db = None
+    args.from_instance = args.src
+    args.name = args.dst
+    cmd_create(args)
+
+
+def cmd_ls(args):
+    cfg = load_cfg(Path(args.root).resolve())
+    print(f"{'NAME':<14} {'STATUS':<10} {'ADDRESS':<34} {'VERSION':<9} {'EVENTS':<7} {'MEMORY'}")
+    for name, inst in cfg["instances"].items():
+        r = sh(["docker", "inspect", inst["web_container"], "--format", "{{.State.Status}}"], check=False, capture=True)
+        status = r.stdout.strip() if r.returncode == 0 else "missing"
+        mem = "-"
+        if status == "running":
+            s = sh(["docker", "stats", "--no-stream", "--format", "{{.MemUsage}}", inst["web_container"]], check=False, capture=True)
+            if s.returncode == 0:
+                mem = s.stdout.strip()
+        ev = "on" if inst.get("events") else "-"
+        print(f"{name:<14} {status:<10} {site_url(inst):<34} {inst['image'].rsplit(':', 1)[-1]:<9} {ev:<7} {mem}")
+
+
+def cmd_lifecycle(args):
+    root = Path(args.root).resolve()
+    cfg = load_cfg(root)
+    inst = cfg["instances"].get(args.name)
+    if not inst:
+        sys.exit(f"Instance `{args.name}` not found.")
+    cs = [inst["web_container"], inst["proxy_container"]]
+    if args.cmd == "start":
+        ensure_network_and_db(root, cfg)
+        if inst.get("events"):
+            ensure_mq_vhost(root, cfg, inst.get("mq_vhost") or args.name)
+        sh(["docker", "start", *cs], capture=True)
+        print(f"Started `{args.name}`: {site_url(inst)}")
+    elif args.cmd == "stop":
+        sh(["docker", "stop", *cs], capture=True)
+        print(f"Stopped `{args.name}`.")
+    elif args.cmd == "restart":
+        sh(["docker", "restart", *cs], capture=True)
+        print(f"Restarted `{args.name}`: {site_url(inst)}")
+    elif args.cmd == "logs":
+        sh(["docker", "logs", "--tail", str(args.tail), inst["web_container"]])
+    elif args.cmd == "upgrade":
+        ensure_image(root, args.image)
+        inst["image"] = args.image
+        for k in ("ram", "cpus", "warm_user", "warm_password", "warm_screens"):
+            v = getattr(args, k, None)
+            if v is not None:
+                inst[k] = v or None
+        if inst.get("warm_user") and not inst.get("warm_password"):
+            inst["warm_password"] = inst.get("admin_password") or "setup"
+        save_cfg(root, cfg)
+        ensure_uid1000_ownership(inst["image"], Path(inst["site_dir"]), Path(inst["data_dir"]))
+        start_instance_containers(root, cfg, args.name)
+        print(f"`{args.name}` now runs {args.image}: {site_url(inst)}")
+    elif args.cmd == "rm":
+        sh(["docker", "rm", "-f", *cs], check=False, capture=True)
+        psql(cfg, "postgres", f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{inst['db']}' AND pid <> pg_backend_pid();", check=False)
+        psql(cfg, "postgres", f'DROP DATABASE IF EXISTS "{inst["db"]}";', check=False)
+        if inst.get("events") or inst.get("mq_vhost"):
+            delete_mq_vhost(cfg, inst.get("mq_vhost") or args.name)
+        rm_tree_safe(root / "instances" / args.name, inst.get("image", cfg["image"]))
+        rm_tree_safe(root / "caddy" / args.name, inst.get("image", cfg["image"]))
+        del cfg["instances"][args.name]
+        save_cfg(root, cfg)
+        print(f"Removed sandbox `{args.name}` and its database `{inst['db']}`.")
+
+
+def cmd_doctor(args):
+    cfg = load_cfg(Path(args.root).resolve())
+    inst = cfg["instances"].get(args.name)
+    if not inst:
+        sys.exit(f"Instance `{args.name}` not found.")
+    base = site_url(inst).rstrip("/") if inst.get("domain") else f"http://{'127.0.0.1' if inst['bind'] == '0.0.0.0' else inst['bind']}:{inst['port']}/acu"
+    ok = True
+
+    def check(label, fn):
+        nonlocal ok
+        t0 = time.time()
+        try:
+            detail = fn()
+            print(f"  PASS  {label:<32} ({time.time()-t0:.2f}s) {detail}")
+        except Exception as e:
+            ok = False
+            print(f"  FAIL  {label:<32} ({time.time()-t0:.2f}s) {e}")
+
+    print(f"Checking `{args.name}` ({base})...")
+
+    def site_up():
+        """A site that was just started needs a minute until it answers."""
+        t0, told = time.time(), False
+        while time.time() - t0 < 300:
+            try:
+                urllib.request.urlopen(base + "/Frames/Login.aspx", timeout=240).close()
+                return
+            except urllib.error.HTTPError as e:
+                if e.code not in (502, 503):
+                    return
+            except (urllib.error.URLError, OSError) as e:
+                if "CERTIFICATE" in str(e):
+                    return
+            if not told:
+                print("  ...    waiting for the site to start", flush=True)
+                told = True
+            time.sleep(2)
+
+    def chk_db():
+        return f"users={psql(cfg, inst['db'], 'SELECT count(*) FROM users;')}"
+
+    def chk_static():
+        req = urllib.request.Request(base + "/Icons/logoMinA.svg", headers={"Accept-Encoding": "gzip"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            by = r.headers.get("X-Acu-Served-By")
+            if by != "caddy-static":
+                raise RuntimeError(f"Expected X-Acu-Served-By=caddy-static, got {by}")
+            return f"{r.status} served-by={by} enc={r.headers.get('Content-Encoding')}"
+
+    def chk_webconfig_blocked():
+        try:
+            urllib.request.urlopen(base + "/Web.config", timeout=10)
+            raise RuntimeError("Web.config returned 200 instead of 403!")
+        except urllib.error.HTTPError as e:
+            if e.code != 403:
+                raise RuntimeError(f"Expected 403, got {e.code}")
+            return "403 Forbidden (protected by Caddy)"
+
+    def chk_login_and_main():
+        class NR(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *a): return None
+        ua = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/142.0.0.0 Safari/537.36"
+        jar = http.cookiejar.CookieJar()
+        nr = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar), NR())
+        nr.addheaders = [("User-Agent", ua)]
+        body = nr.open(base + "/Frames/Login.aspx?ReturnUrl=%2facu%2f", timeout=240).read().decode("utf-8", "replace")
+        fields = {}
+        for m in re.finditer(r"<input[^>]*>", body):
+            n = re.search(r'name="([^"]+)"', m.group(0))
+            v = re.search(r'value="([^"]*)"', m.group(0))
+            if n:
+                fields[html.unescape(n.group(1))] = html.unescape(v.group(1)) if v else ""
+        login_pw = args.password if args.password is not None else (inst.get("admin_password") or "setup")
+        fields.update({
+            "ctl00$phUser$txtUser": args.user, "ctl00$phUser$txtPass": login_pw,
+            "ctl00$phUser$MultiFactorPipelineNotStarted": "false", "ctl00$phUser$MultiFactorHubConnectionFailed": "true",
+            "ctl00$phLogo$cmbLang": "en-US", "__EVENTTARGET": "", "__EVENTARGUMENT": "",
+        })
+        req = urllib.request.Request(
+            base + "/Frames/Login.aspx?ReturnUrl=%2facu%2f",
+            urllib.parse.urlencode(fields).encode(),
+            {"Referer": base + "/Frames/Login.aspx?ReturnUrl=%2facu%2f", "Content-Type": "application/x-www-form-urlencoded", "User-Agent": ua},
+        )
+        try:
+            r0 = nr.open(req, timeout=240)
+            msg = re.findall(r'id="lblMsg"[^>]*>([^<]*)', r0.read().decode("utf-8", "replace"))
+            raise RuntimeError(f"Login returned {r0.status} (no redirect), msg={msg}")
+        except urllib.error.HTTPError as e:
+            loc = e.headers.get("Location")
+            if e.code != 302:
+                raise RuntimeError(f"Login returned HTTP {e.code} Loc={loc}")
+        r = nr.open(base + "/Main", timeout=90)
+        return f"Login->302 ({loc}), /Main->{r.status} ({len(r.read())} bytes)"
+
+    site_up()
+    check("PostgreSQL 18 DB", chk_db)
+    if inst.get("events") and cfg.get("mq_container"):
+        def chk_mq():
+            vh = inst.get("mq_vhost") or args.name
+            r = sh(["docker", "exec", "-u", "rabbitmq", cfg["mq_container"], "rabbitmq-diagnostics", "-q", "ping"], check=False, capture=True)
+            if r.returncode != 0:
+                raise RuntimeError(r.stdout.strip() or f"exit {r.returncode}")
+            rv = sh(["docker", "exec", "-u", "rabbitmq", cfg["mq_container"], "rabbitmqctl", "-q", "list_vhosts"], check=False, capture=True)
+            vhosts = [x.strip() for x in (rv.stdout or "").splitlines()]
+            if vh not in vhosts:
+                raise RuntimeError(f"vhost `{vh}` missing on {cfg['mq_container']}")
+            return f"ok ({cfg['mq_container']}/{vh})"
+        check("RabbitMQ 4.2 MQ", chk_mq)
+    check("Caddy static offload", chk_static)
+    check("Web.config 403 guard", chk_webconfig_blocked)
+    check("WebForms Login + /Main", chk_login_and_main)
+    sys.exit(0 if ok else 1)
+
+
+def main():
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(line_buffering=True)
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, lambda *_: sys.exit(143))
+    p = argparse.ArgumentParser(prog="windowless", description="Acumatica ERP sandboxes on a plain Linux server, for tests and demos")
+    p.add_argument("--version", action="version", version=VERSION)
+    p.add_argument("--root", default=str(DEFAULT_ROOT), help="where everything is kept (default: ./state, or $WINDOWLESS_ROOT)")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    def add_init_opts(sp):
+        sp.add_argument("--msi", help="your Acumatica installer, AcumaticaERPInstall-*.msi")
+        sp.add_argument("--product-dir", help="instead of --msi: a folder with the unpacked installer")
+        sp.add_argument("--pg-dump", help="instead of a new database: a pg_dump file (custom format)")
+        sp.add_argument("--data", default="SalesDemo", choices=["SalesDemo", "System", "T100", "U100"], help="sample company (only SalesDemo was tested)")
+        sp.add_argument("--image", default=DEFAULT_IMAGE, help="another image than the one of this version")
+        sp.add_argument("--prefix", default="windowless", help="first part of the containers' names")
+        sp.add_argument("--pg-password", default=None, help="password for the database server (default: random)")
+        sp.add_argument("--app-password", default=None, help="password of the site at the database (default: random)")
+        sp.add_argument("--force-db", action="store_true", help="make the database for new sandboxes again")
+        sp.add_argument("--skip-warm", action="store_true", help="leave out the preparation; every new sandbox is slow at first then")
+
+    def add_instance_opts(sp, with_image=True):
+        sp.add_argument("--port", type=int, default=8080, help="port on this server (default: 8080)")
+        sp.add_argument("--bind", default="127.0.0.1", help="address on this server (default: 127.0.0.1, only from this server itself)")
+        sp.add_argument("--domain", default=None, help="name of the sandbox on the internet; gets an HTTPS certificate by itself")
+        sp.add_argument("--admin-password", default=None, help="password for admin (default: setup, or a random one if others can reach the sandbox)")
+        sp.add_argument("--keep-demo-users", action="store_true", help="leave the other demo users switched on, although others can reach the sandbox")
+        sp.add_argument("--ram", default="8g", help="memory limit of the site (default: 8g)")
+        sp.add_argument("--cpus", default=None, help="processor limit of the site, for example 4")
+        sp.add_argument("--warm-user", default=None, help="open the most used pages once after each start, signed in as this user")
+        sp.add_argument("--warm-password", default=None, help="password for --warm-user (default: the one of admin)")
+        sp.add_argument("--warm-screens", default=None, help="which pages, for example \"AR303000 SO301000\"")
+        sp.add_argument("--events", action="store_true", help="with Business Events and push notifications (starts RabbitMQ)")
+        if with_image:
+            sp.add_argument("--image", default=None)
+
+    pi = sub.add_parser("init", help="only the first part of up: unpack the installer, make the database, prepare")
+    add_init_opts(pi)
+    pi.add_argument("--ram", default="8g")
+    pi.add_argument("--cpus", default=None)
+    pi.set_defaults(func=cmd_init)
+
+    pup = sub.add_parser("up", help="everything from the installer to the first sandbox; continues where it was interrupted")
+    add_init_opts(pup)
+    add_instance_opts(pup, with_image=False)
+    pup.add_argument("--name", default="demo1")
+    pup.set_defaults(func=cmd_up)
+
+    pc = sub.add_parser("create", help="another clean sandbox")
+    pc.add_argument("name")
+    pc.add_argument("--from-db", default=None)
+    pc.add_argument("--from-instance", default=None)
+    add_instance_opts(pc)
+    pc.set_defaults(func=cmd_create)
+
+    pcl = sub.add_parser("clone", help="a copy of a sandbox with everything in it")
+    pcl.add_argument("src")
+    pcl.add_argument("dst")
+    add_instance_opts(pcl)
+    pcl.set_defaults(func=cmd_clone)
+
+    sub.add_parser("ls", help="what runs, where, how much memory").set_defaults(func=cmd_ls)
+    for c in ("start", "stop", "restart", "rm"):
+        sp = sub.add_parser(c, help={"start": "start a sandbox", "stop": "stop it", "restart": "stop and start it", "rm": "remove it, with its database"}[c])
+        sp.add_argument("name")
+        sp.set_defaults(func=cmd_lifecycle)
+
+    plg = sub.add_parser("logs", help="messages of the site")
+    plg.add_argument("name")
+    plg.add_argument("--tail", type=int, default=60)
+    plg.set_defaults(func=cmd_lifecycle)
+
+    pu = sub.add_parser("upgrade", help="move a sandbox to a newer image")
+    pu.add_argument("name")
+    pu.add_argument("--image", default=DEFAULT_IMAGE)
+    pu.add_argument("--ram", default=None)
+    pu.add_argument("--cpus", default=None)
+    pu.add_argument("--warm-user", default=None)
+    pu.add_argument("--warm-password", default=None)
+    pu.add_argument("--warm-screens", default=None)
+    pu.set_defaults(func=cmd_lifecycle)
+
+    pd = sub.add_parser("doctor", help="is it healthy?")
+    pd.add_argument("name")
+    pd.add_argument("--user", default="admin")
+    pd.add_argument("--password", default=None)
+    pd.set_defaults(func=cmd_doctor)
+
+    args = p.parse_args()
+    args.func(args)
+
+
+if __name__ == "__main__":
+    main()
